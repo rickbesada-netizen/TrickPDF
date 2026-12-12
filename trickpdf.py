@@ -2,8 +2,8 @@
 
 Features
 - Open / view PDFs (drag & drop), thumbnails, zoom, page navigation
-- Edit Text: change any line of text in place, in its own font, size and
-  colour (the change is written into the page, not laid on top)
+- Edit Text: change any text in place, in its own font, size and colour;
+  whole paragraphs reflow across their lines (written into the page, not on top)
 - Ctrl+F find with live highlights, next / previous
 - Delete matches (true removal of the text, not a white box on top),
   delete current match, replace matches with new text, highlight matches
@@ -20,6 +20,7 @@ Features
 """
 
 import datetime
+import difflib
 import html
 import io
 import json
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from types import SimpleNamespace
 
 import pymupdf
 from PySide6.QtCore import (Qt, QBuffer, QByteArray, QIODevice, QPointF, QRectF,
@@ -49,14 +51,14 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "TrickPDF"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 MAX_UNDO = 25
 
 # (key, toolbar label, tooltip) for the Annotate toolbar
 ANNOT_TOOLS = [
     ("browse", "🖐 Browse", "Scroll and read (double-click text or an annotation to edit it)"),
     ("select", "➤ Select", "Drag an annotation to move it; double-click to edit or delete it"),
-    ("edittext", "✏ Edit Text", "Click any line of text to change it, in its own font, size and colour"),
+    ("edittext", "✏ Edit Text", "Click any text to change it, in its own font, size and colour; paragraphs reflow"),
     ("highlight", "🖍 Highlight", "Drag across text to highlight it"),
     ("underline", "U̲nderline", "Drag across text to underline it"),
     ("strike", "S̶trike", "Drag across text to strike it through"),
@@ -274,11 +276,15 @@ def crop_page(page, left, top, right, bottom):
 
 
 # -------------------------------------------------------------- text editing
-# A line is edited in place: its characters are removed from the page content
-# (not covered up) and the line is written again in the same font, size and
-# colour on the same baseline. Unchanged characters keep their exact original
-# positions; those after the change move by the change in width. If the font of
-# the unchanged start cannot be reproduced exactly, that start is left as it was.
+# Text is edited in place: its characters are removed from the page content
+# (not covered up) and written again in the same font, size and colour.
+# A paragraph is the run of evenly spaced, aligned, full lines around the one
+# clicked. A change that fits its own line keeps every other character exactly
+# where it was; otherwise the text reflows from that line on, over the
+# paragraph's own width, line pitch and alignment (justified lines may squeeze
+# spaces a little), with letters spaced the way the document spaces them.
+# Letters the PDF's copy of a font lacks come from every other copy of that font
+# in the document, then the installed font, then a font file the person chooses.
 BASE14 = {"helvetica": "helv", "helveticabold": "hebo", "helveticaitalic": "heit",
           "helveticabolditalic": "hebi", "timesroman": "tiro", "timesbold": "tibo",
           "timesitalic": "tiit", "timesbolditalic": "tibi", "courier": "cour",
@@ -303,6 +309,25 @@ def font_key(name):
     n = re.sub(r"(psmt|mt)$", "", n)
     n = re.sub(r"ps(bold|italic|bolditalic)?$", r"\1", n)
     return re.sub(r"(regular|normal|book)$", "", n)
+
+
+def load_font_files():
+    """Font files the person chose for fonts that are not installed: font_key -> path."""
+    try:
+        with open(os.path.join(data_dir(), "fontfiles.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        return {k: v for k, v in saved.items() if isinstance(v, str) and os.path.isfile(v)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_font_files(files):
+    try:
+        os.makedirs(data_dir(), exist_ok=True)
+        with open(os.path.join(data_dir(), "fontfiles.json"), "w", encoding="utf-8") as fh:
+            json.dump(files, fh, indent=1)
+    except OSError:  # remembered for this session only
+        pass
 
 
 def _font_dirs():
@@ -431,14 +456,123 @@ class FontSource:
         return b"".join(out)
 
 
+class _Pen:
+    """Lays text along a baseline in the fonts chosen for each span and collects
+    what to write. Positions are (u, v): u along the line, v across it.
+
+    Letters are spaced the way the document itself spaces them: the program
+    that made a PDF rounds glyph widths its own way (Word, for one, sets letters
+    slightly tighter than the font says), so the spacing is learned from the
+    text already there, and text is written in runs whose font spacing stays
+    within 0.02 pt of it."""
+
+    TOLERANCE = 0.02
+
+    def __init__(self, te, space_w=None):
+        self.te, self.space_w = te, space_w
+        self.ops, self.missing, self._cands = [], {}, {}
+        self.adv, self.ratio = {}, {}
+
+    def cands(self, span):
+        if id(span) not in self._cands:
+            self._cands[id(span)] = self.te.candidates(span)
+        return self._cands[id(span)]
+
+    @staticmethod
+    def _key(span):
+        return span["font"], round(span["size"], 2)
+
+    def learn(self, rows):
+        """Learn letter spacing from horizontal rows of the document's own text."""
+        samples, ratios = {}, {}
+        for row in rows:
+            if not TextEditor.horizontal(row):
+                continue
+            cs = [(c, s) for s in row["spans"] for c in s["chars"]]
+            gaps = []
+            for (c, s), (n, _) in zip(cs, cs[1:]):
+                if abs(n["origin"][1] - c["origin"][1]) > 0.01:
+                    continue
+                meas = n["origin"][0] - c["origin"][0]
+                src = self.te.pieces(c["c"], s, self.cands(s), None)[0][1]
+                nat = src.width(c["c"], s["size"])
+                if nat <= 0 or abs(meas - nat) > 0.25 * s["size"]:
+                    continue
+                gaps.append((c["c"], s, meas, nat))
+            sp = sorted(m / n for ch, _, m, n in gaps if ch == " ")
+            stretched = bool(sp) and sp[len(sp) // 2] > 1.08  # justified: spaces are not natural
+            for ch, s, meas, nat in gaps:
+                if ch == " " and stretched:
+                    continue
+                samples.setdefault(self._key(s) + (ch,), []).append(meas)
+                if ch != " ":
+                    ratios.setdefault(self._key(s), []).append(meas / nat)
+        def average(v):  # the writer spreads its rounding over the letters
+            mid = sorted(v)[len(v) // 2]
+            near = [x for x in v if abs(x - mid) <= 0.1 * abs(mid) + 0.05]
+            return sum(near) / len(near)
+        self.adv = {k: average(v) for k, v in samples.items()}
+        self.ratio = {k: average(v) for k, v in ratios.items()}
+        return self
+
+    def _advance(self, ch, src, span):
+        k = self._key(span)
+        if k + (ch,) in self.adv:
+            return self.adv[k + (ch,)]
+        return src.width(ch, span["size"]) * self.ratio.get(k, 1.0)
+
+    def _space(self, src, span):
+        if src.has_space():
+            return self._advance(" ", src, span)
+        k = self._key(span) + (" ",)
+        return self.adv.get(k) or self.space_w or 0.25 * span["size"]
+
+    def _walk(self, u, v, text, span, record):
+        size = span["size"]
+        for piece, src in self.te.pieces(text, span, self.cands(span), self.missing if record else None):
+            run, start, natural = "", u, 0.0
+            for ch in piece:
+                if ch == " " and not src.has_space():
+                    if record and run:
+                        self.ops.append((start, v, run, src, span))
+                    run = ""
+                    u += self._space(src, span)
+                    continue
+                if not run:
+                    start, natural = u, 0.0
+                elif abs(start + natural - u) > self.TOLERANCE:
+                    if record:
+                        self.ops.append((start, v, run, src, span))
+                    run, start, natural = "", u, 0.0
+                run += ch
+                natural += src.width(ch, size)
+                u += self._advance(ch, src, span)
+            if record and run:
+                self.ops.append((start, v, run, src, span))
+        return u
+
+    def width(self, text, span):
+        return self._walk(0.0, 0.0, text, span, False)
+
+    def write(self, u, v, text, span):
+        """Write text from u; returns where it ends."""
+        return self._walk(u, v, text, span, True)
+
+
 class TextEditor:
-    """Edits lines of text in one document, in their own fonts."""
+    """Edits text in one document in its own fonts: single lines, and whole
+    paragraphs that reflow across their lines."""
 
-    def __init__(self, doc):
+    def __init__(self, doc, font_files=None):
         self.doc = doc
+        self.font_files = font_files if font_files is not None else {}  # font_key -> file chosen
         self._fonts = {}
+        self._doc_fonts = None
 
-    # --- reading lines
+    def forget_fonts(self):
+        self._fonts, self._doc_fonts = {}, None
+
+    # --- reading text
     @staticmethod
     def lines(page):
         out = []
@@ -450,6 +584,45 @@ class TextEditor:
     @staticmethod
     def line_text(line):
         return "".join(c["c"] for s in line["spans"] for c in s["chars"])
+
+    @staticmethod
+    def horizontal(line):
+        dx, dy = line["dir"]
+        return abs(dx - 1) < 1e-3 and abs(dy) < 1e-3
+
+    @staticmethod
+    def rows(page):
+        """Text lines, with pieces that sit next to each other on one baseline
+        joined into one row (PDF writers often split a line into pieces)."""
+        lines = TextEditor.lines(page)
+        flat = [l for l in lines if TextEditor.horizontal(l)]
+
+        def base(l):
+            return l["spans"][0]["chars"][0]["origin"][1]
+
+        def size(l):
+            return max(s["size"] for s in l["spans"])
+
+        flat.sort(key=lambda l: (base(l), l["bbox"][0]))
+        out = []
+        for l in flat:
+            cur = out[-1] if out else None
+            if (cur is not None and abs(base(l) - base(cur)) < 0.2 * size(l)
+                    and abs(size(l) - size(cur)) <= 0.3 * size(l)
+                    and -0.5 <= l["bbox"][0] - cur["bbox"][2] < 1.2 * size(l)):
+                spans = list(cur["spans"])
+                gap = l["bbox"][0] - cur["bbox"][2]
+                if (gap > 0.15 * size(l) and not TextEditor.line_text(cur).endswith(" ")
+                        and not TextEditor.line_text(l).startswith(" ")):
+                    b = cur["bbox"]
+                    spans.append(dict(spans[-1], chars=[{
+                        "c": " ", "origin": (b[2], base(cur)),
+                        "bbox": (b[2], b[1], l["bbox"][0], b[3])}]))
+                r = pymupdf.Rect(cur["bbox"]) | pymupdf.Rect(l["bbox"])
+                out[-1] = {"dir": (1.0, 0.0), "bbox": tuple(r), "spans": spans + list(l["spans"])}
+            else:
+                out.append(l)
+        return out + [l for l in lines if not TextEditor.horizontal(l)]
 
     @staticmethod
     def line_at(lines, point, margin=2):
@@ -475,6 +648,119 @@ class TextEditor:
                 return i
         return len(TextEditor.line_text(line).rstrip())
 
+    # --- paragraphs
+    @staticmethod
+    def geom(row):
+        chars = [c for s in row["spans"] for c in s["chars"]]
+        vis = [i for i, c in enumerate(chars) if not c["c"].isspace()]
+        first = chars[vis[0]]
+        fw_end = first["bbox"][2]
+        for c in chars[vis[0]:]:
+            if c["c"].isspace():
+                break
+            fw_end = c["bbox"][2]
+        return SimpleNamespace(left=first["bbox"][0], right=chars[vis[-1]]["bbox"][2],
+                               base=chars[0]["origin"][1], size=max(s["size"] for s in row["spans"]),
+                               fw=fw_end - first["bbox"][0])
+
+    @staticmethod
+    def paragraph_at(rows, row):
+        """The rows of the paragraph that row belongs to, top to bottom: rows of
+        one size, evenly spaced and aligned, where each row is full (the next
+        row's first word would not have fitted on it)."""
+        if not TextEditor.horizontal(row):
+            return [row]
+        geo = {id(r): TextEditor.geom(r) for r in rows if TextEditor.horizontal(r)}
+        g0 = geo[id(row)]
+        size, sp = g0.size, 0.28 * g0.size
+        para = [row]
+        step = [None]
+
+        def extent(extra=None):
+            gs = [geo[id(r)] for r in para] + ([extra] if extra else [])
+            return min(g.left for g in gs), max(g.right for g in gs)
+
+        def near(ref, below):
+            gr = geo[id(ref)]
+            L, R = extent()
+            found = []
+            for r in rows:
+                g = geo.get(id(r))
+                if g is None or any(r is x for x in para) or abs(g.size - size) > 0.15 * size:
+                    continue
+                if min(R, g.right) - max(L, g.left) <= 0.3 * min(R - L, g.right - g.left):
+                    continue
+                if (g.base > gr.base + 0.3 * size) if below else (g.base < gr.base - 0.3 * size):
+                    found.append(r)
+            if not found:
+                return None
+            return (min if below else max)(found, key=lambda r: geo[id(r)].base)
+
+        def spaced(a, b):
+            gap = geo[id(b)].base - geo[id(a)].base
+            return gap <= 1.8 * size and (step[0] is None or abs(gap - step[0]) <= 0.25 * size)
+
+        def aligned(g, ref_left, ref):
+            return (abs(g.left - ref_left) <= 0.5 * size
+                    or abs((g.left + g.right) - (ref.left + ref.right)) <= 3
+                    or abs(g.right - ref.right) <= 1)
+
+        while True:  # downwards
+            cur = para[-1]
+            nxt = near(cur, True)
+            if nxt is None or not spaced(cur, nxt):
+                break
+            gc, gn = geo[id(cur)], geo[id(nxt)]
+            rest_left = geo[id(para[1])].left if len(para) > 1 else gn.left
+            first_indent = len(para) == 1 and 0 < gc.left - gn.left <= 4 * size
+            if not (aligned(gn, rest_left, gc) or first_indent):
+                break
+            L, R = extent(gn)
+            if (gc.right - gc.left) + sp + gn.fw <= (R - L) - 0.5 and not first_indent and \
+                    gc.right + sp + gn.fw <= R - 0.5:
+                break  # cur is a short last line
+            step[0] = step[0] or gn.base - gc.base
+            para.append(nxt)
+        while True:  # upwards
+            top = para[0]
+            prv = near(top, False)
+            if prv is None or not spaced(prv, top):
+                break
+            gt, gp = geo[id(top)], geo[id(prv)]
+            rest_left = geo[id(para[1])].left if len(para) > 1 else gt.left
+            if gt.left > rest_left + 0.5 * size:
+                break  # top is an indented first line
+            indented = 0 < gp.left - rest_left <= 4 * size
+            if not (aligned(gp, rest_left, gt) or indented):
+                break
+            L, R = extent(gp)
+            if gp.right + sp + gt.fw <= R - 0.5:
+                break  # prv is the short last line of an earlier paragraph
+            step[0] = step[0] or gt.base - gp.base
+            para.insert(0, prv)
+            if indented:
+                break
+        return para
+
+    @staticmethod
+    def styled(rows):
+        """(character, span) for each character of the paragraph's text, and the
+        index each row starts at. Rows join with a space, or directly after a hyphen."""
+        out, starts = [], []
+        for r in rows:
+            cs = [(c["c"], s) for s in r["spans"] for c in s["chars"]]
+            while cs and cs[-1][0].isspace():
+                cs.pop()
+            if out and out[-1][0] not in ("-", "\xad"):
+                out.append((" ", out[-1][1]))
+            starts.append(len(out))
+            out += cs
+        return out, starts
+
+    @staticmethod
+    def paragraph_text(rows):
+        return "".join(c for c, _ in TextEditor.styled(rows)[0])
+
     # --- fonts
     def _cached(self, key, make):
         if key not in self._fonts:
@@ -493,8 +779,21 @@ class TextEditor:
                               label="the document's own font")
         return self._cached(("embedded", xref), make)
 
+    def _doc_font_xrefs(self, key):
+        """Every embedded copy of a font in the document: PDF writers often split
+        one font into several subsets, each holding different letters."""
+        if self._doc_fonts is None:
+            found = {}
+            for pno in range(len(self.doc)):
+                for f in self.doc.get_page_fonts(pno, full=True):
+                    xs = found.setdefault(font_key(f[3]), [])
+                    if f[0] not in xs:
+                        xs.append(f[0])
+            self._doc_fonts = found
+        return self._doc_fonts.get(key, [])
+
     def _system(self, key):
-        path = system_fonts().get(key)
+        path = self.font_files.get(key) or system_fonts().get(key)
         if not path:
             return None
 
@@ -509,10 +808,10 @@ class TextEditor:
     def _standard(self, code):
         return self._cached(("standard", code), lambda: FontSource(pymupdf.Font(code), code, label=code))
 
-    def candidates(self, span, page_fonts):
+    def candidates(self, span):
         """Fonts that look exactly like the span's font, best first."""
         key = font_key(span["font"])
-        out = [self._embedded(f[0]) for f in page_fonts if font_key(f[3]) == key]
+        out = [self._embedded(x) for x in self._doc_font_xrefs(key)]
         out.append(self._system(key))
         if key in BASE14:
             out.append(self._standard(BASE14[key]))
@@ -536,8 +835,9 @@ class TextEditor:
         chain = [s for s in chain if s]
         return next((s for s in chain if s.covers(ch)), chain[0])
 
-    def _pieces(self, text, span, cands, missing):
-        """Split text into [text, FontSource] runs, in one font where possible."""
+    def pieces(self, text, span, cands, missing):
+        """Split text into [text, FontSource] runs, in one font where possible.
+        Characters no matching font has are recorded in missing (if given)."""
         for s in cands:
             if all(s.covers(c) for c in text):
                 return [[text, s]]
@@ -546,15 +846,38 @@ class TextEditor:
             s = next((s for s in cands if s.covers(c)), None)
             if s is None:
                 s = self.substitute(span, c)
-                missing.setdefault((span["font"], s.label), set()).add(c)
+                if missing is not None:
+                    key = font_key(span["font"])
+                    info = missing.setdefault(span["font"], {
+                        "chars": set(), "sub": s.label, "key": key,
+                        # PDF readers draw a standard font with their own copy, so it needs no file
+                        "installed": key in BASE14 or self._system(key) is not None})
+                    info["chars"].add(c)
             if pieces and pieces[-1][1] is s:
                 pieces[-1][0] += c
             else:
                 pieces.append([c, s])
         return pieces
 
-    # --- editing
-    def plan(self, page, line, new_text, page_fonts=None):
+    @staticmethod
+    def _result(redact, writes, direction, pen, overflow=False):
+        warnings = [f"“{''.join(sorted(i['chars']))}” is not in {font}, so it was written in {i['sub']}."
+                    for font, i in pen.missing.items()]
+        return {"redact": redact, "writes": writes, "dir": direction, "missing": pen.missing,
+                "warnings": warnings, "overflow": overflow}
+
+    @staticmethod
+    def _dots(chars):
+        """Tiny redaction squares at character centres: removes exactly those characters."""
+        out = []
+        for c in chars:
+            b = c["bbox"]
+            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            out.append(pymupdf.Rect(cx - 0.15, cy - 0.15, cx + 0.15, cy + 0.15))
+        return out
+
+    # --- editing one line
+    def plan(self, page, line, new_text):
         """What to remove and write so the line reads new_text, or None if unchanged."""
         chars = [(c, s) for s in line["spans"] for c in s["chars"]]
         core = "".join(c["c"] for c, _ in chars).rstrip()
@@ -562,8 +885,6 @@ class TextEditor:
         new = new_text.replace("\n", " ").rstrip()
         if new == core or not n:
             return None
-        if page_fonts is None:
-            page_fonts = page.get_fonts(full=True)
         p = 0
         while p < min(n, len(new)) and core[p] == new[p]:
             p += 1
@@ -578,31 +899,7 @@ class TextEditor:
 
         spaces = sorted((c["bbox"][2] - c["bbox"][0]) * abs(dx) + (c["bbox"][3] - c["bbox"][1]) * abs(dy)
                         for c, _ in chars if c["c"] == " ")
-        space_w = spaces[len(spaces) // 2] if spaces else None
-        missing, ops, fonts = {}, [], {}
-
-        def cands(span):
-            if id(span) not in fonts:
-                fonts[id(span)] = self.candidates(span, page_fonts)
-            return fonts[id(span)]
-
-        def layout(u0, text, span):
-            size = span["size"]
-            for piece, src in self._pieces(text, span, cands(span), missing):
-                if src.has_space():
-                    ops.append((u0, piece, src, span))
-                    u0 += src.width(piece, size)
-                    continue
-                for tok in re.split(r"( +)", piece):
-                    if tok.startswith(" "):
-                        u0 += len(tok) * (space_w or 0.25 * size)
-                    elif tok:
-                        ops.append((u0, tok, src, span))
-                        u0 += src.width(tok, size)
-            return u0
-
-        def advance(c, span):
-            return self._pieces(c["c"], span, cands(span), {})[0][1].width(c["c"], span["size"])
+        pen = _Pen(self, spaces[len(spaces) // 2] if spaces else None).learn([line])
 
         def runs(seq, delta):
             """Write original characters at their own positions (moved by delta),
@@ -610,40 +907,252 @@ class TextEditor:
             run, reach = [], 0.0
             for c, s in seq + [(None, None)]:
                 if run:
-                    reach += advance(*run[-1])
+                    reach += pen.width(run[-1][0]["c"], run[-1][1])
                     if c is None or s is not run[-1][1] or abs(u(c) - u(run[0][0]) - reach) > 0.02:
-                        layout(u(run[0][0]) + delta, "".join(x["c"] for x, _ in run), run[0][1])
+                        pen.write(u(run[0][0]) + delta, 0, "".join(x["c"] for x, _ in run), run[0][1])
                         run, reach = [], 0.0
                 if c is not None:
                     run.append((c, s))
 
         def exact(seq):
-            return all(any(all(f.covers(c["c"]) for c, sp in seq if sp is s) for f in cands(s))
+            return all(any(all(f.covers(c["c"]) for c, sp in seq if sp is s) for f in pen.cands(s))
                        for s in {id(s): s for _, s in seq}.values())
 
         if p < n:
             start, style = u(chars[p][0]), chars[p][1]
         else:  # typing at the end of the line
             last, style = chars[n - 1]
-            start = u(last) + advance(last, style)
+            start = u(last) + pen.width(last["c"], style)
         # The unchanged start is written again too, so the line stays one line for
         # search and copy, unless its font cannot be reproduced exactly.
         first = 0 if exact(chars[:p]) else p
         runs(chars[first:p], 0)
-        end = layout(start, new[p:len(new) - q], style) if len(new) - q > p else start
+        end = pen.write(start, 0, new[p:len(new) - q], style) if len(new) - q > p else start
         if q:
             runs(chars[n - q:n], end - u(chars[n - q][0]))
+        writes = [(pymupdf.Point(ax + uu * dx, ay + uu * dy), t, src, span)
+                  for uu, _, t, src, span in pen.ops]
+        return self._result(self._dots([c for c, _ in chars[first:]]), writes, (dx, dy), pen)
 
-        redact = []
-        for c, _ in chars[first:]:
-            b = c["bbox"]
-            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-            redact.append(pymupdf.Rect(cx - 0.15, cy - 0.15, cx + 0.15, cy + 0.15))
-        writes = [(pymupdf.Point(ax + uu * dx, ay + uu * dy), t, src, span) for uu, t, src, span in ops]
-        warnings = [f"“{''.join(sorted(cs))}” is not in {font}, so it was written in {sub}."
-                    for (font, sub), cs in missing.items()]
-        return {"redact": redact, "writes": writes, "dir": (dx, dy), "warnings": warnings}
+    # --- editing a paragraph
+    @staticmethod
+    def alignment(rows, geo, pen):
+        if len(rows) < 2:
+            return "left"
+        R = max(g.right for g in geo)
+        lefts, rights = [g.left for g in geo], [g.right for g in geo]
 
+        def stretched(row):
+            """Word gaps wider than the font's space: justified text."""
+            cs = [(c, s) for s in row["spans"] for c in s["chars"]]
+            ratios = []
+            for (c, s), (nxt, _) in zip(cs, cs[1:]):
+                natural = pen.width(" ", s)
+                if c["c"] == " " and not nxt["c"].isspace() and natural > 0:
+                    ratios.append((nxt["origin"][0] - c["origin"][0]) / natural)
+            ratios.sort()
+            return bool(ratios) and ratios[len(ratios) // 2] > 1.08
+
+        if all(abs(g.right - R) <= 1.0 for g in geo[:-1]) and any(stretched(r) for r in rows[:-1]):
+            return "justify"
+        centres = [(a + b) / 2 for a, b in zip(lefts, rights)]
+        if max(centres) - min(centres) <= 1.5 and max(lefts) - min(lefts) > 2:
+            return "center"
+        if max(rights) - min(rights) <= 1.0 and max(lefts) - min(lefts) > 2:
+            return "right"
+        return "left"
+
+    def _right_edge(self, page, rows, geo, pen, align):
+        """Where the paragraph's lines wrap. Each full line ends before it, and the
+        next line's first word would have crossed it; within that range a margin
+        matching the left one is the likeliest."""
+        lo = max(g.right for g in geo)
+        if align != "left":
+            return lo
+        hi = min(g.right + pen.width(" ", r["spans"][-1]) + n.fw
+                 for g, n, r in zip(geo, geo[1:], rows))
+        if hi <= lo:
+            return lo
+        mirror = page.cropbox.width - min(g.left for g in geo)
+        return mirror if lo <= mirror < hi else (lo + hi) / 2
+
+    def plan_paragraph(self, page, rows, new_text):
+        """What to remove and write so the paragraph reads new_text (a line break
+        starts a new line). Text reflows over the paragraph's own lines, width and
+        alignment; rows the change does not reach are left exactly as they were.
+        None if unchanged."""
+        old_styled, starts = self.styled(rows)
+        old = "".join(c for c, _ in old_styled)
+        new = "\n".join(part.rstrip() for part in new_text.replace("\r", "").split("\n")).strip(" \n")
+        if new == old:
+            return None
+        if len(rows) == 1 and not self.horizontal(rows[0]):
+            return self.plan(page, rows[0], new.replace("\n", " "))
+        geo = [self.geom(r) for r in rows]
+        spaces = sorted(c["bbox"][2] - c["bbox"][0] for r in rows for s in r["spans"]
+                        for c in s["chars"] if c["c"] == " ")
+        pen = _Pen(self, spaces[len(spaces) // 2] if spaces else None).learn(rows)
+        align = self.alignment(rows, geo, pen)
+        width_of = page.cropbox.width
+        if len(rows) > 1:
+            L, R = min(g.left for g in geo[1:]), self._right_edge(page, rows, geo, pen, align)
+        else:  # one line: it may grow to the page's margin on the other side
+            L, R = geo[0].left, max(geo[0].right, width_of - geo[0].left)
+        p = 0
+        while p < min(len(old), len(new)) and old[p] == new[p]:
+            p += 1
+        q = 0
+        while q < min(len(old), len(new)) - p and old[-1 - q] == new[-1 - q]:
+            q += 1
+        ri = max(i for i, s in enumerate(starts) if s <= p)
+        end_old = len(old) - q
+        re_ = max(i for i, s in enumerate(starts) if s <= max(p, end_old - 1))
+        row_len = (starts[ri + 1] - 1 if ri + 1 < len(rows) and old_styled[starts[ri + 1] - 1][0] == " "
+                   else starts[ri + 1] if ri + 1 < len(rows) else len(old)) - starts[ri]
+
+        # A change inside one left-aligned row that still fits, and does not let the
+        # next row's first word move up, keeps every other character where it is.
+        mid = new[p:len(new) - q]
+        if ri == re_ and "\n" not in mid and align == "left" and end_old - starts[ri] <= row_len:
+            style = old_styled[p][1] if p < len(old) else old_styled[-1][1]
+            removed = sum(pen.width(c, s) for c, s in old_styled[p:end_old])
+            new_right = geo[ri].right + (pen.width(mid, style) if mid else 0) - removed
+            pulls = ri + 1 < len(rows) and new_right + 0.28 * geo[ri].size + geo[ri + 1].fw <= R - 0.5
+            if new_right <= R + 0.5 and not pulls:
+                a, b = p - starts[ri], end_old - starts[ri]
+                row_text = old[starts[ri]:starts[ri] + row_len]
+                one = self.plan(page, rows[ri], row_text[:a] + mid + row_text[b:])
+                if one:
+                    return one
+        return self._reflow(page, rows, geo, pen, old_styled, starts, new, q, ri, align, L, R)
+
+    def _reflow(self, page, rows, geo, pen, old_styled, starts, new, q, ri, align, L, R):
+        old = "".join(c for c, _ in old_styled)
+        s0 = starts[ri]
+        old_tail, tail = old_styled[s0:], new[s0:]
+        styles = [None] * len(tail)
+        sm = difflib.SequenceMatcher(None, "".join(c for c, _ in old_tail), tail, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for k in range(j2 - j1):
+                    styles[j1 + k] = old_tail[i1 + k][1]
+            elif tag in ("replace", "insert"):
+                src = old_tail[i1] if tag == "replace" or i1 == 0 else old_tail[i1 - 1]
+                for k in range(j1, j2):
+                    styles[k] = src[1]
+        styles = [s or old_tail[-1][1] for s in styles]
+
+        # words: (start, end) in tail; a None entry is a forced line break
+        items = []
+        for m in re.finditer(r"\n|[^ \n]+", tail):
+            items.append(None if m.group() == "\n" else (m.start(), m.end()))
+
+        def word_width(a, b):
+            w, k = 0.0, a
+            while k < b:
+                j = k
+                while j < b and styles[j] is styles[k]:
+                    j += 1
+                w += pen.width(tail[k:j], styles[k])
+                k = j
+            return w
+
+        def space_width(k):
+            s = styles[k - 1] if k > 0 else styles[0]
+            return pen.width(" ", s)
+
+        sizes = [g.size for g in geo]
+        step = (sorted(b.base - a.base for a, b in zip(geo, geo[1:]))[(len(geo) - 1) // 2]
+                if len(geo) > 1 else 1.2 * max(sizes))
+        first_left = geo[0].left
+
+        def baseline(row):
+            return geo[row].base if row < len(rows) else geo[-1].base + (row - len(rows) + 1) * step
+
+        # lay the words into lines
+        # justified text may squeeze its spaces a little to fit a word, as Word and TeX do
+        squeeze = 0.9 if align == "justify" else 1.0
+        lines, cur, cur_w, row, after_break = [], [], 0.0, ri, False
+        left = geo[ri].left
+        converged = None
+        idx = 0
+        while idx < len(items):
+            it = items[idx]
+            if it is None:
+                lines.append((row, left, cur, True))
+                row, cur, cur_w, after_break = row + 1, [], 0.0, True
+                left = first_left
+                idx += 1
+                continue
+            a, b = it
+            ww = word_width(a, b)
+            gap = space_width(a) if cur else 0.0
+            if cur and left + cur_w + (gap * squeeze) + ww > R + 0.5:
+                lines.append((row, left, cur, False))
+                row, cur, cur_w, after_break = row + 1, [], 0.0, False
+                left = L if len(rows) > 1 else geo[0].left
+                # the rest is unchanged text starting where an old row started: stop
+                old_at = s0 + a + (len(old) - len(new))
+                if (row < len(rows) and s0 + a >= len(new) - q and old_at == starts[row]
+                        and abs(left - geo[row].left) < 0.5):
+                    converged = row
+                    break
+                continue
+            cur.append((a, b, ww))
+            cur_w += gap * squeeze + ww
+            idx += 1
+        if converged is None and cur:
+            lines.append((row, left, cur, True))
+        last_row = converged if converged is not None else len(rows)
+
+        # write them
+        for row, left, words, ends in lines:
+            v = baseline(row)
+            natural = sum(w for _, _, w in words) + sum(space_width(a) for a, _, _ in words[1:])
+            x, extra = left, 0.0
+            if align == "center":
+                x = (L + R) / 2 - natural / 2
+            elif align == "right":
+                x = R - natural
+            elif align == "justify" and len(words) > 1 and (not ends or natural > R - left):
+                extra = (R - left - natural) / (len(words) - 1)
+            for n_, (a, b, ww) in enumerate(words):
+                if n_:
+                    x += space_width(a) + extra
+                k = a
+                while k < b:
+                    j = k
+                    while j < b and styles[j] is styles[k]:
+                        j += 1
+                    pen.write(x + word_width(a, k), v, tail[k:j], styles[k])
+                    k = j
+                x += ww
+        writes = [(pymupdf.Point(u, v), t, src, span) for u, v, t, src, span in pen.ops]
+        redact = self._dots([c for r in rows[ri:last_row] for s in r["spans"] for c in s["chars"]])
+
+        # new lines below the paragraph must not run into what is there
+        overflow = False
+        extra_rows = [(row, left, words) for row, left, words, _ in lines if row >= len(rows)]
+        if extra_rows:
+            mine = {tuple(round(v, 1) for v in r["bbox"]) for r in rows}
+            others = [pymupdf.Rect(r["bbox"]) for r in self.rows(page)
+                      if tuple(round(v, 1) for v in r["bbox"]) not in mine]
+            others += [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
+            box = pymupdf.Rect(min(g.left for g in geo), min(pymupdf.Rect(r["bbox"]).y0 for r in rows),
+                               max(g.right for g in geo), max(pymupdf.Rect(r["bbox"]).y1 for r in rows))
+            for d in page.get_drawings():
+                rect = pymupdf.Rect(d["rect"])
+                if not rect.contains(box):  # a frame around the paragraph is not in the way
+                    others.append(rect)
+            top_size = max(sizes)
+            for row, left, words in extra_rows:
+                v = baseline(row)
+                area = pymupdf.Rect(L, v - 0.8 * top_size, R, v + 0.2 * top_size)
+                if v + 0.2 * top_size > page.cropbox.height or any(area.intersects(o) for o in others):
+                    overflow = True
+        return self._result(redact, writes, (1.0, 0.0), pen, overflow)
+
+    # --- writing
     def apply(self, page, plans):
         plans = [pl for pl in plans if pl]
         if not plans:
@@ -677,11 +1186,16 @@ class TextEditor:
                 else:
                     kw["morph"] = (pt, pymupdf.Matrix(math.degrees(math.atan2(dy, dx))))
                 page.insert_text(pt, text, **kw)
+        self._doc_fonts = None  # the page now holds fonts it did not before
         return [w for pl in plans for w in pl["warnings"]]
 
     def edit_line(self, page, line, new_text):
-        """Make the line read new_text. Returns warnings about substituted fonts."""
+        """Make one line read new_text. Returns warnings about substituted fonts."""
         return self.apply(page, [self.plan(page, line, new_text)])
+
+    def edit_paragraph(self, page, rows, new_text):
+        """Make a paragraph read new_text. Returns warnings about substituted fonts."""
+        return self.apply(page, [self.plan_paragraph(page, rows, new_text)])
 
 
 def _xlsx_col(n):
@@ -1164,19 +1678,31 @@ class SignaturePad(QDialog):
             self.accept()
 
 
-class InlineTextEdit(QLineEdit):
-    """The box a line of PDF text is edited in, laid over the line itself.
-    Enter or clicking elsewhere applies the change; Esc cancels it."""
+class ParagraphEdit(QPlainTextEdit):
+    """The box a paragraph of PDF text is edited in, laid over the paragraph.
+    Text wraps as it will on the page. Enter or clicking elsewhere applies the
+    change, Shift+Enter starts a new line, Esc cancels."""
 
-    def __init__(self, page_widget, viewer, doc, index, line):
+    def __init__(self, page_widget, viewer, doc, index, rows):
         super().__init__(page_widget)
-        self.viewer, self.doc, self.index, self.line = viewer, doc, index, line
-        self.original = TextEditor.line_text(line).rstrip()
-        self.returnPressed.connect(lambda: viewer.finish_text_edit(True))
+        self.viewer, self.doc, self.index, self.rows = viewer, doc, index, rows
+        self.original = TextEditor.paragraph_text(rows)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setTabChangesFocus(True)
+
+    def text(self):
+        return self.toPlainText()
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
             self.viewer.finish_text_edit(False)
+            return
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if e.modifiers() & Qt.ShiftModifier:
+                self.insertPlainText("\n")
+            else:
+                self.viewer.finish_text_edit(True)
             return
         super().keyPressEvent(e)
 
@@ -1345,8 +1871,9 @@ class MainWindow(QMainWindow):
         self.tool_colors = {k: QColor(*DEFAULT_COLORS.get(k, (220, 40, 40)))
                             for k, _, _ in ANNOT_TOOLS}
         self._te = None              # TextEditor of the open document
-        self._line_cache = {}        # page index -> text lines
-        self._editor = None          # open InlineTextEdit
+        self._line_cache = {}        # page index -> text rows and paragraphs
+        self._editor = None          # open ParagraphEdit
+        self._font_files = load_font_files()  # font name -> font file the person chose
         self._fonts_written = False  # text edits embedded fonts: trim them on save
         self._qt_families = {}
 
@@ -2051,7 +2578,6 @@ class MainWindow(QMainWindow):
             by_page.setdefault(pno, []).append(r)
         for pno, rects in by_page.items():
             page = self.doc[pno]
-            fonts = page.get_fonts(full=True)
             plans, done = [], set()
             for line in TextEditor.lines(page):
                 lr = pymupdf.Rect(line["bbox"])
@@ -2061,7 +2587,7 @@ class MainWindow(QMainWindow):
                     continue
                 new, k = rx.subn(lambda m: rep, TextEditor.line_text(line))
                 if k:
-                    plans.append(te.plan(page, line, new, fonts))
+                    plans.append(te.plan(page, line, new))
                     done |= mine
             warnings += te.apply(page, plans)
             self._fonts_written = self._fonts_written or bool(plans)
@@ -2372,30 +2898,46 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- edit text
     def text_editor(self):
         if self._te is None or self._te.doc is not self.doc:
-            self._te = TextEditor(self.doc)
+            self._te = TextEditor(self.doc, self._font_files)
             self._line_cache = {}
         return self._te
 
-    def page_lines(self, index):
+    def _page_text(self, index):
         self.text_editor()
         if index not in self._line_cache:
-            self._line_cache[index] = TextEditor.lines(self.doc[index])
+            self._line_cache[index] = {"rows": TextEditor.rows(self.doc[index]), "paras": {}}
         return self._line_cache[index]
 
-    def _line_under(self, index, point):
-        """(page, line) for on-screen page point, line None if no text is there."""
+    def page_lines(self, index):
+        """The text rows of a page (cached until the page changes)."""
+        return self._page_text(index)["rows"]
+
+    def _paragraph_under(self, index, point):
+        """(page, paragraph rows, row) at an on-screen page point; rows None if no text is there."""
         page = self.doc[index]
-        return page, TextEditor.line_at(self.page_lines(index),
-                                        pymupdf.Point(point) * page.derotation_matrix)
+        cache = self._page_text(index)
+        row = TextEditor.line_at(cache["rows"], pymupdf.Point(point) * page.derotation_matrix)
+        if row is None:
+            return page, None, None
+        if id(row) not in cache["paras"]:
+            cache["paras"][id(row)] = TextEditor.paragraph_at(cache["rows"], row)
+        return page, cache["paras"][id(row)], row
+
+    @staticmethod
+    def _rows_rect(rows):
+        r = pymupdf.Rect(rows[0]["bbox"])
+        for row in rows[1:]:
+            r |= pymupdf.Rect(row["bbox"])
+        return r
 
     def text_line_rect(self, index, point):
-        """On-screen rect (widget pixels) of the text line under point, or None."""
+        """On-screen rect (widget pixels) of the paragraph under point, or None."""
         if not self.doc:
             return None
-        page, line = self._line_under(index, point)
-        if line is None:
+        page, para, _ = self._paragraph_under(index, point)
+        if para is None:
             return None
-        r = pymupdf.Rect(line["bbox"]) * page.rotation_matrix
+        r = self._rows_rect(para) * page.rotation_matrix
         z = self.zoom
         return QRectF(r.x0 * z - 2, r.y0 * z - 1, r.width * z + 4, r.height * z + 2)
 
@@ -2404,7 +2946,7 @@ class MainWindow(QMainWindow):
         key = font_key(span["font"])
         if key not in self._qt_families:
             fam = None
-            path = system_fonts().get(key)
+            path = self._font_files.get(key) or system_fonts().get(key)
             if path:
                 fid = QFontDatabase.addApplicationFont(path)
                 fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
@@ -2415,43 +2957,59 @@ class MainWindow(QMainWindow):
         return self._qt_families[key]
 
     def begin_text_edit(self, index, point):
-        """Open an editing box over the line of text at an on-screen page point."""
+        """Open an editing box over the paragraph of text at an on-screen page point."""
         self.finish_text_edit(True)
         if not self.doc or index >= len(self.pages):
             return False
-        page, line = self._line_under(index, point)
-        if line is None:
+        page, para, row = self._paragraph_under(index, point)
+        if para is None:
             self.status.showMessage("There is no text there. To add new text, use the Text box tool.", 5000)
             return False
         pt = pymupdf.Point(point) * page.derotation_matrix
-        at = TextEditor.char_index(line, pt)
-        chars = [(c, s) for s in line["spans"] for c in s["chars"]]
-        span = chars[min(at, len(chars) - 1)][1]
+        styled, starts = TextEditor.styled(para)
+        k = next(i for i, r in enumerate(para) if r is row)
+        at = min(starts[k] + TextEditor.char_index(row, pt), len(styled))
+        span = styled[min(at, len(styled) - 1)][1]
         z = self.zoom
-        ed = InlineTextEdit(self.pages[index], self, self.doc, index, line)
+        ed = ParagraphEdit(self.pages[index], self, self.doc, index, para)
         bold = "bold" if span["flags"] & F_BOLD else "normal"
         italic = "italic" if span["flags"] & F_ITALIC else "normal"
         px = max(6, round(span["size"] * z))
         ed.setStyleSheet(
-            f"QLineEdit {{ background:white; color:#{span['color']:06x}; border:1px solid #2f6feb;"
-            f" border-radius:0; padding:0 1px; font-family:'{self._qt_family(span)}'; font-size:{px}px;"
+            f"QPlainTextEdit {{ background:white; color:#{span['color']:06x}; border:1px solid #2f6feb;"
+            f" border-radius:0; padding:0; font-family:'{self._qt_family(span)}'; font-size:{px}px;"
             f" font-weight:{bold}; font-style:{italic}; selection-background-color:#9cc0ff;"
             f" selection-color:black; }}")
-        ed.setText(ed.original)
-        r = pymupdf.Rect(line["bbox"]) * page.rotation_matrix
-        h = max(int(r.height * z) + 4, ed.sizeHint().height())
+        ed.document().setDocumentMargin(1)
+        ed.setPlainText(ed.original)
+        r = self._rows_rect(para) * page.rotation_matrix
+        one = len(para) == 1
+        ed.setLineWrapMode(QPlainTextEdit.NoWrap if one else QPlainTextEdit.WidgetWidth)
+        frame = 2 * ed.frameWidth() + 4
 
         def fit():
-            w = ed.fontMetrics().horizontalAdvance(ed.text()) + px + 12
-            ed.resize(max(int(r.width * z) + 8, w), h)
+            fm = ed.fontMetrics()
+            if one:
+                w = max(fm.horizontalAdvance(line) for line in (ed.text().split("\n") or [""]))
+                ed.resize(max(int(r.width * z) + 8, w + px + 12),
+                          max(int(r.height * z) + 4, ed.text().count("\n") * fm.lineSpacing()
+                              + fm.lineSpacing() + frame))
+            else:
+                ed.resize(int(r.width * z) + 8 + frame, ed.height())
+                lines = max(1, int(ed.document().size().height()))
+                ed.resize(ed.width(), max(int(r.height * z) + 4, lines * fm.lineSpacing() + frame))
         ed.textChanged.connect(fit)
-        ed.move(int(r.x0 * z) - 3, int(r.y0 * z + r.height * z / 2 - h / 2))
+        ed.move(int(r.x0 * z) - 4, int(r.y0 * z) - 3)
         fit()
-        ed.setCursorPosition(min(at, len(ed.original)))
+        cur = ed.textCursor()
+        cur.setPosition(min(at, len(ed.original)))
+        ed.setTextCursor(cur)
         ed.show()
+        QTimer.singleShot(0, fit)  # the document lays out once shown
         ed.setFocus()
         self._editor = ed
-        self.status.showMessage("Type your change · Enter to apply · Esc to cancel", 8000)
+        self.status.showMessage("Type your change · Enter to apply · Shift+Enter for a new line · Esc to cancel",
+                                8000)
         return True
 
     def finish_text_edit(self, commit=True):
@@ -2461,14 +3019,86 @@ class MainWindow(QMainWindow):
         new = ed.text()
         ed.hide()
         ed.deleteLater()
-        if commit and ed.doc is self.doc and new.rstrip() != ed.original:
-            self.apply_text_edit(ed.index, ed.line, new)
+        if commit and ed.doc is self.doc and new.strip() != ed.original.strip():
+            self.apply_text_edit(ed.index, ed.rows, new)
 
-    def apply_text_edit(self, index, line, new):
-        """Make one line read `new`, in its own font. True if the page changed."""
+    def _resolve_fonts(self, page, rows, new):
+        """Plan the edit. Where the PDF's copy of a font lacks a typed letter and the
+        font is not installed, ask for its font file rather than use a lookalike.
+        Returns the plan, or None if the person cancelled."""
+        te = self.text_editor()
+        asked = set()
+        while True:
+            plan = te.plan_paragraph(page, rows, new)
+            if plan is None:
+                return None
+            todo = [(font, i) for font, i in plan["missing"].items()
+                    if not i["installed"] and i["key"] not in asked]
+            if not todo:
+                return plan
+            font, info = todo[0]
+            asked.add(info["key"])
+            name = re.sub(r"^[A-Z]{6}\+", "", font)
+            letters = "".join(sorted(info["chars"]))
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("Font needed")
+            box.setText(f"“{letters}” is not in the copy of {name} inside this PDF, "
+                        f"and {name} is not installed on this computer.")
+            box.setInformativeText(f"To match the document exactly, choose the {name} font file "
+                                   f"(.ttf or .otf). TrickPDF remembers it for next time.\n\n"
+                                   f"Otherwise it is written in {info['sub']}, which looks similar "
+                                   f"but not identical.")
+            choose = box.addButton("Choose font file…", QMessageBox.AcceptRole)
+            box.addButton(f"Use {info['sub']}", QMessageBox.DestructiveRole)
+            cancel = box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(choose)
+            box.exec()
+            if box.clickedButton() is cancel:
+                return None
+            if box.clickedButton() is not choose:
+                continue
+            path, _ = QFileDialog.getOpenFileName(self, f"Choose the {name} font file",
+                                                  os.path.expanduser("~"),
+                                                  "Fonts (*.ttf *.otf *.ttc);;All files (*)")
+            if not path:
+                asked.discard(info["key"])
+                continue
+            try:
+                chosen = pymupdf.Font(fontfile=path)
+            except Exception as ex:
+                QMessageBox.warning(self, APP_NAME, f"That file is not a font TrickPDF can use:\n{ex}")
+                asked.discard(info["key"])
+                continue
+            if font_key(chosen.name) != info["key"] and QMessageBox.question(
+                    self, "Font needed", f"That file is {chosen.name}, not {name}. Use it anyway?"
+            ) != QMessageBox.Yes:
+                asked.discard(info["key"])
+                continue
+            self._font_files[info["key"]] = path
+            save_font_files(self._font_files)
+            self._qt_families.pop(info["key"], None)
+            te.forget_fonts()
+
+    def apply_text_edit(self, index, rows, new):
+        """Make a paragraph read `new`, reflowed in its own fonts. True if the page changed."""
+        page = self.doc[index]
+        try:
+            plan = self._resolve_fonts(page, rows, new)
+        except Exception as ex:
+            QMessageBox.warning(self, APP_NAME, f"That text could not be changed:\n{ex}")
+            return False
+        if plan is None:
+            return False
+        if plan["overflow"] and QMessageBox.question(
+                self, "Text no longer fits",
+                "The new text needs more lines than the paragraph has, and the extra lines would "
+                "run into what is below them or off the page.\n\nApply it anyway?"
+        ) != QMessageBox.Yes:
+            return False
         self.snapshot()
         try:
-            warnings = self.text_editor().edit_line(self.doc[index], line, new)
+            warnings = self.text_editor().apply(page, [plan])
         except Exception as ex:  # leave the document as it was
             self.doc = pymupdf.open("pdf", self.undo_stack.pop())
             self._te = None

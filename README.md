@@ -10,11 +10,18 @@ A lightweight PDFGear-style PDF editor for Windows.
 - Open recent files, new blank PDF (Ctrl+N), print (Ctrl+P)
 
 **Edit text**
-- **✏ Edit Text** (Ctrl+T, or double-click any text): click a line and type. The change is written
-  into the page in the line's own font, size and colour, on the same baseline; the words you didn't
-  change stay exactly where they were. The edited line still searches and copies as normal text.
-  If you type a character the document's font doesn't have, TrickPDF uses the same font from
-  Windows; if that isn't installed either, the status bar says which font stood in.
+- **✏ Edit Text** (Ctrl+T, or double-click any text): click a paragraph and type. The whole paragraph
+  opens for editing, and when you press Enter the text flows over its lines again the way the
+  original program laid it out: same width, line spacing and alignment (including justified text),
+  in the text's own font, size and colour. Shift+Enter starts a new line; Esc cancels.
+  A small change that fits on its line leaves every other word exactly where it was.
+  The edited text still searches and copies as normal text.
+- **Letters the document's font doesn't include**: PDFs often carry only the letters they use.
+  TrickPDF takes a new letter from the same font installed in Windows. If that font isn't
+  installed, it asks you to choose the font file (and remembers it), so the letter is still in the
+  exact same font.
+- If the new text needs more lines than the paragraph has and would run into what's below it,
+  TrickPDF asks before applying it.
 - **Delete this / Delete all**: actually removes the matched text from the PDF (Ctrl+Shift+Delete)
 - **Replace all**: swap a word or phrase for new text, in the original font
 - **Highlight all**: add real highlight annotations to every match
