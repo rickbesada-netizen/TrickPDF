@@ -3,3 +3,4 @@ build/
 dist/
 *.spec
 *.tmp
+build_assets/

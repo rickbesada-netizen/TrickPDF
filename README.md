@@ -10,8 +10,13 @@ A lightweight PDFGear-style PDF editor for Windows.
 - Open recent files, new blank PDF (Ctrl+N), print (Ctrl+P)
 
 **Edit text**
+- **✏ Edit Text** (Ctrl+T, or double-click any text): click a line and type. The change is written
+  into the page in the line's own font, size and colour, on the same baseline; the words you didn't
+  change stay exactly where they were. The edited line still searches and copies as normal text.
+  If you type a character the document's font doesn't have, TrickPDF uses the same font from
+  Windows; if that isn't installed either, the status bar says which font stood in.
 - **Delete this / Delete all**: actually removes the matched text from the PDF (Ctrl+Shift+Delete)
-- **Replace all**: swap a word or phrase for new text
+- **Replace all**: swap a word or phrase for new text, in the original font
 - **Highlight all**: add real highlight annotations to every match
 - Remove a list of words everywhere in one go
 
@@ -46,7 +51,15 @@ A lightweight PDFGear-style PDF editor for Windows.
 - Undo (Ctrl+Z), Save (Ctrl+S), Save As
 
 ## Download
-Grab `TrickPDF.exe` from the **Releases** page (built automatically on every push to `main`).
+From the **Releases** page (built automatically on every push to `main`):
+
+- **TrickPDF-Setup.exe** (recommended): installs TrickPDF like any Windows app, with a Start menu
+  entry, its own taskbar icon you can pin, an optional desktop shortcut, and "Open with" for PDF
+  files. Uninstall it from Settings → Apps.
+- **TrickPDF.exe**: a portable copy that runs without installing. It takes a few seconds to start.
+
+Windows may say "Windows protected your PC" because the app isn't signed: choose **More info**,
+then **Run anyway**.
 
 ## Run from source
 ```

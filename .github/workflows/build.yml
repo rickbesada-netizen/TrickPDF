@@ -1,4 +1,4 @@
-name: Build Windows exe
+name: Build Windows app
 
 on:
   push:
@@ -20,18 +20,57 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
-      - name: Build TrickPDF.exe
+      - name: Make icon and version details
+        shell: pwsh
+        run: |
+          $v = python packaging/build_assets.py build_assets | Select-Object -Last 1
+          if ($LASTEXITCODE) { throw "build_assets failed" }
+          "TRICKPDF_VERSION=$v" >> $env:GITHUB_ENV
+      - name: Build app folder (for the installer)
         run: >
-          pyinstaller --noconfirm --onefile --windowed --name TrickPDF
+          pyinstaller --noconfirm --onedir --windowed --name TrickPDF
+          --icon build_assets/trickpdf.ico --version-file build_assets/version_info.txt
           --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.Qt3DCore
           --exclude-module PySide6.QtQuick --exclude-module PySide6.QtQml
           trickpdf.py
+      - name: Build portable TrickPDF.exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name TrickPDF --workpath build/onefile
+          --icon build_assets/trickpdf.ico --version-file build_assets/version_info.txt
+          --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.Qt3DCore
+          --exclude-module PySide6.QtQuick --exclude-module PySide6.QtQml
+          trickpdf.py
+      - name: Check both builds start, edit text and save
+        shell: pwsh
+        run: |
+          foreach ($exe in "dist\TrickPDF\TrickPDF.exe", "dist\TrickPDF.exe") {
+            $p = Start-Process $exe -ArgumentList "--self-test" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$exe --self-test failed with exit code $($p.ExitCode)" }
+            "$exe OK"
+          }
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup install failed" }
+          }
+          & $iscc "/DAppVersion=$env:TRICKPDF_VERSION" packaging\TrickPDF.iss
+          if ($LASTEXITCODE) { throw "installer build failed" }
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: TrickPDF (latest build)
-          body: "Built from ${{ github.sha }}. Download TrickPDF.exe below."
+          body: |
+            TrickPDF ${{ env.TRICKPDF_VERSION }}, built from ${{ github.sha }}.
+
+            **TrickPDF-Setup.exe** (recommended) installs TrickPDF like any Windows app: Start menu, taskbar pinning, a desktop shortcut and "Open with" for PDF files. It opens instantly and can be uninstalled from Settings → Apps.
+
+            **TrickPDF.exe** is a portable copy that runs without installing (it takes a few seconds to start).
           prerelease: false
           make_latest: true
-          files: dist/TrickPDF.exe
+          files: |
+            dist/TrickPDF-Setup.exe
+            dist/TrickPDF.exe

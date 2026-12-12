@@ -2,6 +2,8 @@
 
 Features
 - Open / view PDFs (drag & drop), thumbnails, zoom, page navigation
+- Edit Text: change any line of text in place, in its own font, size and
+  colour (the change is written into the page, not laid on top)
 - Ctrl+F find with live highlights, next / previous
 - Delete matches (true removal of the text, not a white box on top),
   delete current match, replace matches with new text, highlight matches
@@ -20,10 +22,12 @@ Features
 import datetime
 import html
 import io
+import json
 import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,9 +36,9 @@ import zipfile
 import pymupdf
 from PySide6.QtCore import (Qt, QBuffer, QByteArray, QIODevice, QPointF, QRectF,
                             QSettings, QSize, QTimer)
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QIcon, QImage,
-                           QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
-                           QShortcut, QTransform)
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFontDatabase, QIcon, QImage,
+                           QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen,
+                           QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
@@ -45,13 +49,14 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "TrickPDF"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 MAX_UNDO = 25
 
 # (key, toolbar label, tooltip) for the Annotate toolbar
 ANNOT_TOOLS = [
-    ("browse", "🖐 Browse", "Scroll and read (double-click an annotation to edit it)"),
+    ("browse", "🖐 Browse", "Scroll and read (double-click text or an annotation to edit it)"),
     ("select", "➤ Select", "Drag an annotation to move it; double-click to edit or delete it"),
+    ("edittext", "✏ Edit Text", "Click any line of text to change it, in its own font, size and colour"),
     ("highlight", "🖍 Highlight", "Drag across text to highlight it"),
     ("underline", "U̲nderline", "Drag across text to underline it"),
     ("strike", "S̶trike", "Drag across text to strike it through"),
@@ -266,6 +271,417 @@ def crop_page(page, left, top, right, bottom):
     off = page.cropbox.tl  # page coordinates start at the current crop box
     page.set_cropbox(pymupdf.Rect(box.x0 + off.x, box.y0 + off.y, box.x1 + off.x, box.y1 + off.y))
     return True
+
+
+# -------------------------------------------------------------- text editing
+# A line is edited in place: its characters are removed from the page content
+# (not covered up) and the line is written again in the same font, size and
+# colour on the same baseline. Unchanged characters keep their exact original
+# positions; those after the change move by the change in width. If the font of
+# the unchanged start cannot be reproduced exactly, that start is left as it was.
+BASE14 = {"helvetica": "helv", "helveticabold": "hebo", "helveticaitalic": "heit",
+          "helveticabolditalic": "hebi", "timesroman": "tiro", "timesbold": "tibo",
+          "timesitalic": "tiit", "timesbolditalic": "tibi", "courier": "cour",
+          "courierbold": "cobo", "courieritalic": "coit", "courierbolditalic": "cobi",
+          "symbol": "symb", "zapfdingbats": "zadb"}
+# Span flags (PyMuPDF) and character flags (MuPDF)
+F_ITALIC, F_SERIF, F_MONO, F_BOLD = 2, 4, 8, 16
+CF_FILLED, CF_STROKED = 16, 32
+_system_fonts = None
+
+
+def data_dir():
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, APP_NAME)
+
+
+def font_key(name):
+    """Comparable font name: 'ABCDEF+TimesNewRomanPS-BoldMT' and
+    'Times New Roman Bold' both give 'timesnewromanbold'."""
+    n = re.sub(r"^[A-Z]{6}\+", "", name or "").lower()
+    n = re.sub(r"[^a-z0-9]", "", n).replace("oblique", "italic")
+    n = re.sub(r"(psmt|mt)$", "", n)
+    n = re.sub(r"ps(bold|italic|bolditalic)?$", r"\1", n)
+    return re.sub(r"(regular|normal|book)$", "", n)
+
+
+def _font_dirs():
+    if sys.platform.startswith("win"):
+        dirs = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")]
+        if os.environ.get("LOCALAPPDATA"):
+            dirs.append(os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "Windows", "Fonts"))
+        return dirs
+    if sys.platform == "darwin":
+        return ["/System/Library/Fonts", "/Library/Fonts", os.path.expanduser("~/Library/Fonts")]
+    return ["/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.local/share/fonts")]
+
+
+def system_fonts():
+    """font_key -> installed font file. Indexed once, then cached on disk."""
+    global _system_fonts
+    if _system_fonts is not None:
+        return _system_fonts
+    files = []
+    for d in _font_dirs():
+        for root, _, names in os.walk(d):
+            for n in names:
+                if n.lower().endswith((".ttf", ".otf", ".ttc")):
+                    p = os.path.join(root, n)
+                    try:
+                        files.append((p, os.path.getsize(p)))
+                    except OSError:
+                        pass
+    sig = f"{len(files)}:{sum(s for _, s in files)}"
+    cache = os.path.join(data_dir(), "fonts.json")
+    try:
+        with open(cache, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        if saved.get("sig") == sig:
+            _system_fonts = saved["fonts"]
+            return _system_fonts
+    except (OSError, ValueError, AttributeError, KeyError):
+        pass
+    fonts = {}
+    for p, _ in sorted(files):
+        try:
+            fonts.setdefault(font_key(pymupdf.Font(fontfile=p).name), p)
+        except Exception:  # unreadable or unsupported font file
+            continue
+    _system_fonts = fonts
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump({"sig": sig, "fonts": fonts}, fh)
+    except OSError:
+        pass
+    return fonts
+
+
+class FontSource:
+    """A font text can be written in: its metrics, and how to put it on a page."""
+
+    def __init__(self, font, alias, buffer=None, subset=False, label=""):
+        self.font = font
+        self.alias = alias      # resource name, or a Base-14 code when buffer is None
+        self.buffer = buffer
+        self.subset = subset
+        self.label = label
+
+    def covers(self, ch):
+        if ch.isspace():
+            return True
+        if self.buffer is None and self.alias not in ("symb", "zadb"):
+            try:  # Base-14 text is written in WinAnsi encoding
+                ch.encode("cp1252")
+            except UnicodeEncodeError:
+                return False
+        if not self.font.has_glyph(ord(ch)):
+            return False
+        # a subset can keep a character in its map but drop the drawing
+        return not self.subset or not self.font.glyph_bbox(ord(ch)).is_empty
+
+    def has_space(self):
+        return bool(self.font.has_glyph(32))
+
+    def width(self, text, size):
+        # MuPDF writes the widths of an embedded font as whole thousandths of an
+        # em, cut off rather than rounded; text is placed by those widths.
+        if self.buffer is None:
+            return self.font.text_length(text, fontsize=size)
+        return sum(int(self.font.glyph_advance(ord(c)) * 1000 + 1e-6) for c in text) * size / 1000
+
+    def install(self, page):
+        if self.buffer is None:
+            return
+        page.insert_font(fontname=self.alias, fontbuffer=self.buffer)
+        # MuPDF's own character map can name a lookalike (U+00AD for '-', U+00A0
+        # for a space) when one glyph serves several characters; copy and search
+        # then fail. Give the font a map that prefers the plain character. This
+        # must happen before anything reads the font: MuPDF caches the map.
+        doc = page.parent
+        for f in page.get_fonts(full=True):
+            if f[4] == self.alias:
+                kind, val = doc.xref_get_key(f[0], "ToUnicode")
+                if kind == "xref":
+                    doc.update_stream(int(val.split()[0]), self.tounicode())
+                else:
+                    tu = doc.get_new_xref()
+                    doc.update_object(tu, "<<>>")
+                    doc.update_stream(tu, self.tounicode(), new=True)
+                    doc.xref_set_key(f[0], "ToUnicode", f"{tu} 0 R")
+
+    def tounicode(self):
+        best = {}
+        for cp in self.font.valid_codepoints():
+            gid = self.font.has_glyph(cp)
+            if gid and (gid not in best or cp < best[gid]) and not 0xD800 <= cp < 0xE000:
+                best[gid] = cp
+        items = sorted(best.items())
+        out = [b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+               b"/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+               b"/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+               b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"]
+        for i in range(0, len(items), 100):
+            chunk = items[i:i + 100]
+            out.append(b"%d beginbfchar\n" % len(chunk))
+            out += [b"<%04X> <%s>\n" % (g, chr(cp).encode("utf-16-be").hex().upper().encode())
+                    for g, cp in chunk]
+            out.append(b"endbfchar\n")
+        out.append(b"endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+        return b"".join(out)
+
+
+class TextEditor:
+    """Edits lines of text in one document, in their own fonts."""
+
+    def __init__(self, doc):
+        self.doc = doc
+        self._fonts = {}
+
+    # --- reading lines
+    @staticmethod
+    def lines(page):
+        out = []
+        for b in page.get_text("rawdict")["blocks"]:
+            if b["type"] == 0:
+                out += [l for l in b["lines"] if TextEditor.line_text(l).strip()]
+        return out
+
+    @staticmethod
+    def line_text(line):
+        return "".join(c["c"] for s in line["spans"] for c in s["chars"])
+
+    @staticmethod
+    def line_at(lines, point, margin=2):
+        """The line under point (unrotated page coordinates); the smallest wins."""
+        best, area = None, None
+        for line in lines:
+            r = pymupdf.Rect(line["bbox"])
+            hit = pymupdf.Rect(r.x0 - margin, r.y0 - 1, r.x1 + margin, r.y1 + 1)
+            if hit.contains(point) and (best is None or r.get_area() < area):
+                best, area = line, r.get_area()
+        return best
+
+    @staticmethod
+    def char_index(line, point):
+        """Index of the character boundary nearest to point along the line."""
+        dx, dy = line["dir"]
+        chars = [c for s in line["spans"] for c in s["chars"]]
+        pos = point.x * dx + point.y * dy
+        for i, c in enumerate(chars):
+            b = c["bbox"]
+            mid = (b[0] + b[2]) / 2 * dx + (b[1] + b[3]) / 2 * dy
+            if pos < mid:
+                return i
+        return len(TextEditor.line_text(line).rstrip())
+
+    # --- fonts
+    def _cached(self, key, make):
+        if key not in self._fonts:
+            try:
+                self._fonts[key] = make()
+            except Exception:  # a font MuPDF cannot load or embed
+                self._fonts[key] = None
+        return self._fonts[key]
+
+    def _embedded(self, xref):
+        def make():
+            _, ext, _, buf = self.doc.extract_font(xref)
+            if not buf or ext == "n/a":
+                return None
+            return FontSource(pymupdf.Font(fontbuffer=buf), f"TPe{xref}", buf, subset=True,
+                              label="the document's own font")
+        return self._cached(("embedded", xref), make)
+
+    def _system(self, key):
+        path = system_fonts().get(key)
+        if not path:
+            return None
+
+        def make():
+            with open(path, "rb") as fh:
+                buf = fh.read()
+            alias = "TPs" + re.sub(r"[^A-Za-z0-9]", "", os.path.basename(path))[:24]
+            font = pymupdf.Font(fontbuffer=buf)
+            return FontSource(font, alias, buf, label=re.sub(r" Regular$", "", font.name))
+        return self._cached(("system", path), make)
+
+    def _standard(self, code):
+        return self._cached(("standard", code), lambda: FontSource(pymupdf.Font(code), code, label=code))
+
+    def candidates(self, span, page_fonts):
+        """Fonts that look exactly like the span's font, best first."""
+        key = font_key(span["font"])
+        out = [self._embedded(f[0]) for f in page_fonts if font_key(f[3]) == key]
+        out.append(self._system(key))
+        if key in BASE14:
+            out.append(self._standard(BASE14[key]))
+        return [s for s in out if s]
+
+    # wide-coverage fonts tried, in order, for characters no closer font has
+    WIDE = ("arialunicodems", "segoeui", "segoeuisymbol", "microsoftyahei", "yugothic",
+            "malgungothic", "nirmalaui", "segoeuiemoji")
+
+    def substitute(self, span, ch):
+        """The closest common font that has ch, for characters the span's own font lacks."""
+        fl = span["flags"]
+        style = ("bold" if fl & F_BOLD else "") + ("italic" if fl & F_ITALIC else "")
+        family, std = (("couriernew", "co") if fl & F_MONO else
+                       ("timesnewroman", "ti") if fl & F_SERIF else ("arial", "he"))
+        codes = {"he": ["helv", "hebo", "heit", "hebi"], "ti": ["tiro", "tibo", "tiit", "tibi"],
+                 "co": ["cour", "cobo", "coit", "cobi"]}[std]
+        chain = [self._system(family + style), self._system(family),
+                 self._standard(codes[(1 if fl & F_BOLD else 0) + (2 if fl & F_ITALIC else 0)])]
+        chain += [self._system(k) for k in self.WIDE]
+        chain = [s for s in chain if s]
+        return next((s for s in chain if s.covers(ch)), chain[0])
+
+    def _pieces(self, text, span, cands, missing):
+        """Split text into [text, FontSource] runs, in one font where possible."""
+        for s in cands:
+            if all(s.covers(c) for c in text):
+                return [[text, s]]
+        pieces = []
+        for c in text:
+            s = next((s for s in cands if s.covers(c)), None)
+            if s is None:
+                s = self.substitute(span, c)
+                missing.setdefault((span["font"], s.label), set()).add(c)
+            if pieces and pieces[-1][1] is s:
+                pieces[-1][0] += c
+            else:
+                pieces.append([c, s])
+        return pieces
+
+    # --- editing
+    def plan(self, page, line, new_text, page_fonts=None):
+        """What to remove and write so the line reads new_text, or None if unchanged."""
+        chars = [(c, s) for s in line["spans"] for c in s["chars"]]
+        core = "".join(c["c"] for c, _ in chars).rstrip()
+        n = len(core)
+        new = new_text.replace("\n", " ").rstrip()
+        if new == core or not n:
+            return None
+        if page_fonts is None:
+            page_fonts = page.get_fonts(full=True)
+        p = 0
+        while p < min(n, len(new)) and core[p] == new[p]:
+            p += 1
+        q = 0
+        while q < min(n, len(new)) - p and core[n - 1 - q] == new[len(new) - 1 - q]:
+            q += 1
+        dx, dy = line["dir"]
+        ax, ay = chars[0][0]["origin"]
+
+        def u(c):
+            return (c["origin"][0] - ax) * dx + (c["origin"][1] - ay) * dy
+
+        spaces = sorted((c["bbox"][2] - c["bbox"][0]) * abs(dx) + (c["bbox"][3] - c["bbox"][1]) * abs(dy)
+                        for c, _ in chars if c["c"] == " ")
+        space_w = spaces[len(spaces) // 2] if spaces else None
+        missing, ops, fonts = {}, [], {}
+
+        def cands(span):
+            if id(span) not in fonts:
+                fonts[id(span)] = self.candidates(span, page_fonts)
+            return fonts[id(span)]
+
+        def layout(u0, text, span):
+            size = span["size"]
+            for piece, src in self._pieces(text, span, cands(span), missing):
+                if src.has_space():
+                    ops.append((u0, piece, src, span))
+                    u0 += src.width(piece, size)
+                    continue
+                for tok in re.split(r"( +)", piece):
+                    if tok.startswith(" "):
+                        u0 += len(tok) * (space_w or 0.25 * size)
+                    elif tok:
+                        ops.append((u0, tok, src, span))
+                        u0 += src.width(tok, size)
+            return u0
+
+        def advance(c, span):
+            return self._pieces(c["c"], span, cands(span), {})[0][1].width(c["c"], span["size"])
+
+        def runs(seq, delta):
+            """Write original characters at their own positions (moved by delta),
+            one run per stretch the font's own spacing reproduces."""
+            run, reach = [], 0.0
+            for c, s in seq + [(None, None)]:
+                if run:
+                    reach += advance(*run[-1])
+                    if c is None or s is not run[-1][1] or abs(u(c) - u(run[0][0]) - reach) > 0.02:
+                        layout(u(run[0][0]) + delta, "".join(x["c"] for x, _ in run), run[0][1])
+                        run, reach = [], 0.0
+                if c is not None:
+                    run.append((c, s))
+
+        def exact(seq):
+            return all(any(all(f.covers(c["c"]) for c, sp in seq if sp is s) for f in cands(s))
+                       for s in {id(s): s for _, s in seq}.values())
+
+        if p < n:
+            start, style = u(chars[p][0]), chars[p][1]
+        else:  # typing at the end of the line
+            last, style = chars[n - 1]
+            start = u(last) + advance(last, style)
+        # The unchanged start is written again too, so the line stays one line for
+        # search and copy, unless its font cannot be reproduced exactly.
+        first = 0 if exact(chars[:p]) else p
+        runs(chars[first:p], 0)
+        end = layout(start, new[p:len(new) - q], style) if len(new) - q > p else start
+        if q:
+            runs(chars[n - q:n], end - u(chars[n - q][0]))
+
+        redact = []
+        for c, _ in chars[first:]:
+            b = c["bbox"]
+            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            redact.append(pymupdf.Rect(cx - 0.15, cy - 0.15, cx + 0.15, cy + 0.15))
+        writes = [(pymupdf.Point(ax + uu * dx, ay + uu * dy), t, src, span) for uu, t, src, span in ops]
+        warnings = [f"“{''.join(sorted(cs))}” is not in {font}, so it was written in {sub}."
+                    for (font, sub), cs in missing.items()]
+        return {"redact": redact, "writes": writes, "dir": (dx, dy), "warnings": warnings}
+
+    def apply(self, page, plans):
+        plans = [pl for pl in plans if pl]
+        if not plans:
+            return []
+        for pl in plans:
+            for r in pl["redact"]:
+                page.add_redact_annot(r, fill=False)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                              graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+        installed = {f[4] for f in page.get_fonts(full=True)}  # e.g. from an earlier edit
+        for pl in plans:
+            dx, dy = pl["dir"]
+            angle = math.degrees(math.atan2(-dy, dx))
+            right = round(angle / 90) * 90
+            for pt, text, src, span in pl["writes"]:
+                if src.alias not in installed:
+                    src.install(page)
+                    installed.add(src.alias)
+                c = span["color"]
+                cf = span.get("char_flags", CF_FILLED)
+                kw = dict(fontsize=span["size"], fontname=src.alias,
+                          color=((c >> 16 & 255) / 255, (c >> 8 & 255) / 255, (c & 255) / 255),
+                          render_mode=(2 if cf & CF_FILLED and cf & CF_STROKED else 0 if cf & CF_FILLED
+                                       else 1 if cf & CF_STROKED else 3))
+                if kw["render_mode"] in (1, 2):
+                    kw["fill"] = kw["color"]
+                if span.get("alpha", 255) < 255:
+                    kw["fill_opacity"] = span["alpha"] / 255
+                if abs(angle - right) < 0.5:
+                    kw["rotate"] = int(right) % 360
+                else:
+                    kw["morph"] = (pt, pymupdf.Matrix(math.degrees(math.atan2(dy, dx))))
+                page.insert_text(pt, text, **kw)
+        return [w for pl in plans for w in pl["warnings"]]
+
+    def edit_line(self, page, line, new_text):
+        """Make the line read new_text. Returns warnings about substituted fonts."""
+        return self.apply(page, [self.plan(page, line, new_text)])
 
 
 def _xlsx_col(n):
@@ -748,6 +1164,28 @@ class SignaturePad(QDialog):
             self.accept()
 
 
+class InlineTextEdit(QLineEdit):
+    """The box a line of PDF text is edited in, laid over the line itself.
+    Enter or clicking elsewhere applies the change; Esc cancels it."""
+
+    def __init__(self, page_widget, viewer, doc, index, line):
+        super().__init__(page_widget)
+        self.viewer, self.doc, self.index, self.line = viewer, doc, index, line
+        self.original = TextEditor.line_text(line).rstrip()
+        self.returnPressed.connect(lambda: viewer.finish_text_edit(True))
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.viewer.finish_text_edit(False)
+            return
+        super().keyPressEvent(e)
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        if e.reason() != Qt.PopupFocusReason:  # the right-click menu keeps editing
+            QTimer.singleShot(0, lambda: self.viewer._editor is self and self.viewer.finish_text_edit(True))
+
+
 # ------------------------------------------------------------- page widget
 class PageWidget(QLabel):
     def __init__(self, viewer, index):
@@ -757,14 +1195,23 @@ class PageWidget(QLabel):
         self.rendered_zoom = None
         self._drag = None
         self._sel = None
+        self._hover = None  # on-screen rect of the text line under the mouse (Edit Text)
         self.setObjectName("page")
         self.setAlignment(Qt.AlignCenter)
-        self.setCursor(Qt.CrossCursor if viewer.tool else Qt.ArrowCursor)
+        self.setMouseTracking(True)
+        self.setCursor(viewer.tool_cursor())
+
+    def _page_point(self, e):
+        z = self.viewer.zoom
+        return (e.position().x() / z, e.position().y() / z)
 
     # --- annotation input: points are collected in widget pixels
     def mousePressEvent(self, e):
         if not self.viewer.tool or e.button() != Qt.LeftButton:
             return super().mousePressEvent(e)
+        if self.viewer.tool == "edittext":
+            self.viewer.begin_text_edit(self.index, self._page_point(e))
+            return
         if self.viewer.tool == "select":
             z = self.viewer.zoom
             self._sel = self.viewer.annot_screen_rect(self.index, (e.position().x() / z,
@@ -776,13 +1223,19 @@ class PageWidget(QLabel):
 
     def mouseDoubleClickEvent(self, e):
         if self.viewer.tool in (None, "select") and e.button() == Qt.LeftButton:
-            z = self.viewer.zoom
-            self.viewer.edit_annot_at(self.index, (e.position().x() / z, e.position().y() / z))
+            pt = self._page_point(e)
+            if not self.viewer.edit_annot_at(self.index, pt) and self.viewer.tool is None:
+                self.viewer.begin_text_edit(self.index, pt)
         else:
             super().mouseDoubleClickEvent(e)
 
     def mouseMoveEvent(self, e):
         if self._drag is None:
+            if self.viewer.tool == "edittext":
+                r = self.viewer.text_line_rect(self.index, self._page_point(e))
+                if r != self._hover:
+                    self._hover = r
+                    self.update()
             return super().mouseMoveEvent(e)
         if self.viewer.tool == "ink":
             self._drag.append(e.position())
@@ -801,8 +1254,20 @@ class PageWidget(QLabel):
         z = self.viewer.zoom
         self.viewer.annotate(self.index, [(p.x() / z, p.y() / z) for p in pts])
 
+    def leaveEvent(self, e):
+        if self._hover is not None:
+            self._hover = None
+            self.update()
+        super().leaveEvent(e)
+
     def paintEvent(self, e):
         super().paintEvent(e)
+        if self._hover is not None and self.viewer.tool == "edittext":
+            p = QPainter(self)
+            p.setPen(QPen(QColor(47, 111, 235), 1, Qt.DashLine))
+            p.setBrush(QColor(47, 111, 235, 28))
+            p.drawRect(self._hover)
+            p.end()
         if not self._drag or len(self._drag) < 2:
             return
         tool = self.viewer.tool
@@ -879,6 +1344,11 @@ class MainWindow(QMainWindow):
         self.tool = None
         self.tool_colors = {k: QColor(*DEFAULT_COLORS.get(k, (220, 40, 40)))
                             for k, _, _ in ANNOT_TOOLS}
+        self._te = None              # TextEditor of the open document
+        self._line_cache = {}        # page index -> text lines
+        self._editor = None          # open InlineTextEdit
+        self._fonts_written = False  # text edits embedded fonts: trim them on save
+        self._qt_families = {}
 
         self._build_ui()
         self._update_actions()
@@ -938,6 +1408,9 @@ class MainWindow(QMainWindow):
 
         self.a_tools, tmenu = drop_menu("🧰 Page Tools ▾")
         menu_act(tmenu, "Organize pages…", self.organize_pages, "Ctrl+Shift+O")
+        tb.removeAction(self.a_pages)  # room on the main bar for Edit Text
+        self.a_pages.setText("Extract pages to a new PDF…")
+        tmenu.addAction(self.a_pages)
         menu_act(tmenu, "Watermark…", self.watermark_dialog)
         menu_act(tmenu, "Header && footer…", self.header_footer_dialog)
         menu_act(tmenu, "Page numbers…", self.page_numbers_dialog)
@@ -1001,6 +1474,8 @@ class MainWindow(QMainWindow):
             self.tool_actions[key] = a
         self.tool_actions["browse"].setChecked(True)
         self.tool_group.triggered.connect(lambda a: self.set_tool(a.data()))
+        self.tool_actions["edittext"].setShortcut(QKeySequence("Ctrl+T"))
+        tb.insertAction(self.a_extract, self.tool_actions["edittext"])  # also on the main bar
         at.addSeparator()
         self.color_btn = ColorButton(self.tool_color(), "Annotation colour")
         self.color_btn.setToolTip("Colour for the selected tool")
@@ -1131,6 +1606,7 @@ class MainWindow(QMainWindow):
                   self.a_tools, *self.doc_only):
             a.setEnabled(has)
         self.annot_bar.setEnabled(has)
+        self.tool_actions["edittext"].setEnabled(has)
         self.a_undo.setEnabled(bool(self.undo_stack))
         name = os.path.basename(self.path) if self.path else "Untitled"
         self.setWindowTitle(f"{'• ' if self.dirty else ''}{name} — {APP_NAME}"
@@ -1191,7 +1667,16 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"Opened {os.path.basename(path)} — {len(doc)} pages", 4000)
 
     def _save_to(self, path):
+        self.finish_text_edit(True)
         try:
+            if self._fonts_written:
+                # edited text embedded whole fonts; keep only the characters used
+                try:
+                    self.doc.subset_fonts()
+                except Exception:  # the file is only larger
+                    pass
+                self._fonts_written = False
+                self._te = None
             kw = dict(garbage=3, deflate=True)
             if self.password:
                 kw.update(encryption=pymupdf.PDF_ENCRYPT_AES_256,
@@ -1264,6 +1749,8 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- viewing
     def rebuild(self, keep_scroll=False):
+        self.finish_text_edit(True)  # an open editing box belongs to a page widget
+        self._line_cache = {}
         pos = self.scroll.verticalScrollBar().value()
         for p in self.pages:
             p.setParent(None)
@@ -1312,6 +1799,7 @@ class MainWindow(QMainWindow):
 
     def page_changed(self, index):
         """Refresh one page after an in-place edit (no rebuild of the page list)."""
+        self._line_cache.pop(index, None)
         self.dirty = True
         self._update_actions()
         if index < len(self.pages):
@@ -1355,6 +1843,7 @@ class MainWindow(QMainWindow):
     def set_zoom(self, z):
         if not self.doc:
             return
+        self.finish_text_edit(True)
         cur = self.current_page() or 0
         self.zoom = max(0.25, min(z, 6.0))
         self.zoom_label.setText(f" {int(self.zoom * 100)}% ")
@@ -1534,10 +2023,50 @@ class MainWindow(QMainWindow):
         ) != QMessageBox.Yes:
             return
         self.snapshot()
-        self._redact(self.matches, replacement=rep)
+        try:
+            left, warnings = self._replace_in_lines(self.matches, self.find_edit.text(), rep)
+        except Exception as ex:  # leave the document as it was
+            self.doc = pymupdf.open("pdf", self.undo_stack.pop())
+            self.rebuild(keep_scroll=True)
+            QMessageBox.warning(self, APP_NAME, f"Replace failed:\n{ex}")
+            return
+        if left:  # a phrase split over two lines: plain replacement text
+            self._redact(left, replacement=rep)
         self.changed()
         self.run_search()
-        self.status.showMessage(f"Replaced {n} occurrence(s)", 5000)
+        note = f" ({len(left)} split over lines were written in a standard font)" if left else ""
+        self.status.showMessage(f"Replaced {n} occurrence(s){note}. " + " ".join(dict.fromkeys(warnings)),
+                                8000)
+
+    def _replace_in_lines(self, hits, query, rep):
+        """Replace matches inside their own lines, in the line's own font.
+        Returns (hits that span lines and could not be done so, font warnings)."""
+        pat = re.escape(query)
+        if self.word_cb.isChecked():
+            pat = rf"(?<!\w){pat}(?!\w)"
+        rx = re.compile(pat, 0 if self.case_cb.isChecked() else re.IGNORECASE)
+        te = self.text_editor()
+        by_page, left, warnings = {}, [], []
+        for pno, r in hits:
+            by_page.setdefault(pno, []).append(r)
+        for pno, rects in by_page.items():
+            page = self.doc[pno]
+            fonts = page.get_fonts(full=True)
+            plans, done = [], set()
+            for line in TextEditor.lines(page):
+                lr = pymupdf.Rect(line["bbox"])
+                mine = {i for i, r in enumerate(rects) if i not in done and
+                        lr.contains(pymupdf.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))}
+                if not mine:
+                    continue
+                new, k = rx.subn(lambda m: rep, TextEditor.line_text(line))
+                if k:
+                    plans.append(te.plan(page, line, new, fonts))
+                    done |= mine
+            warnings += te.apply(page, plans)
+            self._fonts_written = self._fonts_written or bool(plans)
+            left += [(pno, r) for i, r in enumerate(rects) if i not in done]
+        return left, warnings
 
     def highlight_all(self):
         if not self.matches:
@@ -1815,22 +2344,145 @@ class MainWindow(QMainWindow):
         if self.tool:
             self.tool_colors[self.tool] = self.color_btn.color
 
+    def tool_cursor(self):
+        return {None: Qt.ArrowCursor, "edittext": Qt.IBeamCursor}.get(self.tool, Qt.CrossCursor)
+
     def set_tool(self, key):
+        self.finish_text_edit(True)
         self.tool = None if key == "browse" else key
         self.tool_actions[key].setChecked(True)
-        cursor = Qt.CrossCursor if self.tool else Qt.ArrowCursor
         for p in self.pages:
-            p.setCursor(cursor)
+            p.setCursor(self.tool_cursor())
+            if p._hover is not None:
+                p._hover = None
+                p.update()
         self.color_btn.set_color(self.tool_color())
-        self.color_btn.setEnabled(self.tool not in (None, "erase", "select", "sign", "image"))
+        self.color_btn.setEnabled(self.tool not in (None, "erase", "select", "sign", "image", "edittext"))
         if self.tool:
             self.status.showMessage(f"{self.tool_actions[key].toolTip()}  ·  Esc to stop", 6000)
 
     def on_escape(self):
-        if self.tool:
+        if self._editor:
+            self.finish_text_edit(False)
+        elif self.tool:
             self.set_tool("browse")
         else:
             self.hide_find()
+
+    # ------------------------------------------------------------- edit text
+    def text_editor(self):
+        if self._te is None or self._te.doc is not self.doc:
+            self._te = TextEditor(self.doc)
+            self._line_cache = {}
+        return self._te
+
+    def page_lines(self, index):
+        self.text_editor()
+        if index not in self._line_cache:
+            self._line_cache[index] = TextEditor.lines(self.doc[index])
+        return self._line_cache[index]
+
+    def _line_under(self, index, point):
+        """(page, line) for on-screen page point, line None if no text is there."""
+        page = self.doc[index]
+        return page, TextEditor.line_at(self.page_lines(index),
+                                        pymupdf.Point(point) * page.derotation_matrix)
+
+    def text_line_rect(self, index, point):
+        """On-screen rect (widget pixels) of the text line under point, or None."""
+        if not self.doc:
+            return None
+        page, line = self._line_under(index, point)
+        if line is None:
+            return None
+        r = pymupdf.Rect(line["bbox"]) * page.rotation_matrix
+        z = self.zoom
+        return QRectF(r.x0 * z - 2, r.y0 * z - 1, r.width * z + 4, r.height * z + 2)
+
+    def _qt_family(self, span):
+        """A Qt font family that looks like the span's font, for the editing box."""
+        key = font_key(span["font"])
+        if key not in self._qt_families:
+            fam = None
+            path = system_fonts().get(key)
+            if path:
+                fid = QFontDatabase.addApplicationFont(path)
+                fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+                fam = fams[0] if fams else None
+            fl = span["flags"]
+            self._qt_families[key] = fam or ("Courier New" if fl & F_MONO else
+                                             "Times New Roman" if fl & F_SERIF else "Arial")
+        return self._qt_families[key]
+
+    def begin_text_edit(self, index, point):
+        """Open an editing box over the line of text at an on-screen page point."""
+        self.finish_text_edit(True)
+        if not self.doc or index >= len(self.pages):
+            return False
+        page, line = self._line_under(index, point)
+        if line is None:
+            self.status.showMessage("There is no text there. To add new text, use the Text box tool.", 5000)
+            return False
+        pt = pymupdf.Point(point) * page.derotation_matrix
+        at = TextEditor.char_index(line, pt)
+        chars = [(c, s) for s in line["spans"] for c in s["chars"]]
+        span = chars[min(at, len(chars) - 1)][1]
+        z = self.zoom
+        ed = InlineTextEdit(self.pages[index], self, self.doc, index, line)
+        bold = "bold" if span["flags"] & F_BOLD else "normal"
+        italic = "italic" if span["flags"] & F_ITALIC else "normal"
+        px = max(6, round(span["size"] * z))
+        ed.setStyleSheet(
+            f"QLineEdit {{ background:white; color:#{span['color']:06x}; border:1px solid #2f6feb;"
+            f" border-radius:0; padding:0 1px; font-family:'{self._qt_family(span)}'; font-size:{px}px;"
+            f" font-weight:{bold}; font-style:{italic}; selection-background-color:#9cc0ff;"
+            f" selection-color:black; }}")
+        ed.setText(ed.original)
+        r = pymupdf.Rect(line["bbox"]) * page.rotation_matrix
+        h = max(int(r.height * z) + 4, ed.sizeHint().height())
+
+        def fit():
+            w = ed.fontMetrics().horizontalAdvance(ed.text()) + px + 12
+            ed.resize(max(int(r.width * z) + 8, w), h)
+        ed.textChanged.connect(fit)
+        ed.move(int(r.x0 * z) - 3, int(r.y0 * z + r.height * z / 2 - h / 2))
+        fit()
+        ed.setCursorPosition(min(at, len(ed.original)))
+        ed.show()
+        ed.setFocus()
+        self._editor = ed
+        self.status.showMessage("Type your change · Enter to apply · Esc to cancel", 8000)
+        return True
+
+    def finish_text_edit(self, commit=True):
+        ed, self._editor = self._editor, None
+        if ed is None:
+            return
+        new = ed.text()
+        ed.hide()
+        ed.deleteLater()
+        if commit and ed.doc is self.doc and new.rstrip() != ed.original:
+            self.apply_text_edit(ed.index, ed.line, new)
+
+    def apply_text_edit(self, index, line, new):
+        """Make one line read `new`, in its own font. True if the page changed."""
+        self.snapshot()
+        try:
+            warnings = self.text_editor().edit_line(self.doc[index], line, new)
+        except Exception as ex:  # leave the document as it was
+            self.doc = pymupdf.open("pdf", self.undo_stack.pop())
+            self._te = None
+            self.rebuild(keep_scroll=True)
+            QMessageBox.warning(self, APP_NAME, f"That text could not be changed:\n{ex}")
+            return False
+        self._fonts_written = True
+        self._line_cache.pop(index, None)
+        self.page_changed(index)
+        if warnings:
+            self.status.showMessage(" ".join(warnings), 10000)
+        else:
+            self.status.showMessage("Text changed · Ctrl+Z to undo", 3000)
+        return True
 
     def annotate(self, index, pts):
         """Add the current tool's annotation. pts are on-screen page points (zoom removed)."""
@@ -2179,10 +2831,11 @@ class MainWindow(QMainWindow):
         self.page_changed(index)
 
     def edit_annot_at(self, index, point):
+        """Edit the annotation under point. False if there is none."""
         page = self.doc[index]
         xref = annot_at(page, pymupdf.Point(point))
         if xref is None:
-            return
+            return False
         annot = page.load_annot(xref)
         kind = annot.type[1]
         stroke = annot.colors.get("stroke") or (1, 0, 0)
@@ -2194,7 +2847,7 @@ class MainWindow(QMainWindow):
         label = "Text:" if kind == "FreeText" else "Comment:"
         if not self._run_form(f"Edit {kind} annotation", [(label, content), ("Colour:", color),
                                                          ("Opacity:", opacity), (None, delete)]):
-            return
+            return True
         self.snapshot()
         page = self.doc[index]
         annot = page.load_annot(xref)
@@ -2210,6 +2863,7 @@ class MainWindow(QMainWindow):
                 annot.set_colors(stroke=col)
                 annot.update()
         self.page_changed(index)
+        return True
 
     def signature_png(self, ask=True):
         data = app_settings().value("signature")
@@ -2710,14 +3364,117 @@ def open_externally(path):
         os.system(f'xdg-open "{path}" >/dev/null 2>&1 &')
 
 
+# ------------------------------------------------------------- app identity
+APP_ID = "TrickPDF.TrickPDF"  # Windows groups taskbar buttons and pins by this
+ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+
+
+def draw_icon(size):
+    """The app icon, drawn: a page with a T on a blue tile."""
+    img = QImage(size, size, QImage.Format_ARGB32_Premultiplied)
+    img.fill(Qt.transparent)
+    s = size / 256
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0, QColor("#3b82f6"))
+    grad.setColorAt(1, QColor("#5b21b6"))
+    p.setBrush(grad)
+    p.drawRoundedRect(QRectF(8 * s, 8 * s, 240 * s, 240 * s), 52 * s, 52 * s)
+    page = QPainterPath()
+    for i, (x, y) in enumerate([(64, 36), (158, 36), (198, 76), (198, 220), (64, 220)]):
+        (page.lineTo if i else page.moveTo)(x * s, y * s)
+    page.closeSubpath()
+    p.setBrush(QColor("white"))
+    p.drawPath(page)
+    fold = QPainterPath()
+    fold.moveTo(158 * s, 36 * s)
+    fold.lineTo(158 * s, 76 * s)
+    fold.lineTo(198 * s, 76 * s)
+    fold.closeSubpath()
+    p.setBrush(QColor("#c7d2fe"))
+    p.drawPath(fold)
+    p.setBrush(QColor("#1d4ed8"))
+    p.drawRect(QRectF(88 * s, 98 * s, 86 * s, 24 * s))
+    p.drawRect(QRectF(119 * s, 98 * s, 24 * s, 88 * s))
+    p.setBrush(QColor("#ef4444"))
+    p.drawRoundedRect(QRectF(88 * s, 196 * s, 86 * s, 10 * s), 5 * s, 5 * s)
+    p.end()
+    return img
+
+
+def app_icon():
+    icon = QIcon()
+    for n in ICON_SIZES:
+        icon.addPixmap(QPixmap.fromImage(draw_icon(n)))
+    return icon
+
+
+def write_ico(path):
+    """Write the icon as a Windows .ico (PNG images, one per size)."""
+    images = []
+    for n in ICON_SIZES:
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        draw_icon(n).save(buf, "PNG")
+        images.append((n, bytes(buf.data())))
+    head = struct.pack("<HHH", 0, 1, len(images))
+    offset = len(head) + 16 * len(images)
+    entries, data = b"", b""
+    for n, png in images:
+        entries += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(png), offset + len(data))
+        data += png
+    with open(path, "wb") as fh:
+        fh.write(head + entries + data)
+
+
+def self_test():
+    """Checks that a packaged build can render, edit and save. 0 = all good."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Total due: 100 USD", fontname="helv", fontsize=12)
+    te = TextEditor(doc)
+    te.edit_line(page, te.lines(page)[0], "Total due: 2,450 USD")
+    ok = "Total due: 2,450 USD" in page.get_text()
+    page.get_pixmap()
+    pymupdf.open("pdf", doc.tobytes())
+    system_fonts()
+    ok = ok and not draw_icon(32).isNull()
+    return 0 if ok else 1
+
+
 def main():
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        except (ImportError, AttributeError, OSError):
+            pass
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(VERSION)
+    app.setOrganizationName(APP_NAME)
+    if "--self-test" in sys.argv:
+        try:
+            sys.exit(self_test())
+        except Exception:
+            sys.exit(2)
+    if "--write-icon" in sys.argv:
+        write_ico(sys.argv[sys.argv.index("--write-icon") + 1])
+        return
+    try:  # dark window frames and native controls to match the dark app (Qt 6.8+)
+        app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    except AttributeError:
+        pass
+    app.setStyle("Fusion")
+    app.setWindowIcon(app_icon())
     app.setStyleSheet(STYLE)
     w = MainWindow()
     w.show()
-    if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
-        w.open_file(sys.argv[1])
+    files = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if files and os.path.exists(files[0]):
+        w.open_file(files[0])
     sys.exit(app.exec())
 
 
