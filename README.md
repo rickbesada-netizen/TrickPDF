@@ -27,6 +27,15 @@ A lightweight PDFGear-style PDF editor for Windows.
 - **Highlight all**: add real highlight annotations to every match
 - Remove a list of words everywhere in one go
 
+**Remove logos and watermarks**
+- **✂ Remove Logo** (Ctrl+Shift+L): point at a logo, watermark, picture, drawing or line of text and
+  it's marked in red; click to remove it. Or drag a box around several pieces.
+- If things overlap, pick which one from the list. Remove only that one, every copy on the page, the
+  same spot on every page, or every copy in the document (or just the pages you type).
+- The thing itself is deleted from the page, so text above or below a watermark stays as it was.
+- On a scanned page the logo is part of the picture: drag a box and choose **Wipe this area** to
+  fill it with the colour around it. Text inside that box goes too.
+
 **Annotate** (tool column on the right)
 - Highlight, underline, strike-through, sticky notes, text boxes
 - Rectangles, ellipses, arrows, freehand drawing

@@ -7,6 +7,8 @@ Features
 - Ctrl+F find with live highlights, next / previous
 - Delete matches (true removal of the text, not a white box on top),
   delete current match, replace matches with new text, highlight matches
+- Remove Logo / Mark: click a logo, watermark, picture or line (or drag a box) and
+  remove just that, once or on every page, without touching what is around it
 - Extract text (whole document, page range, or only the lines that match
   a search) into a separate .txt / .docx / .md document
 - Page tools: rotate, delete, extract pages to new PDF, merge PDFs,
@@ -36,22 +38,25 @@ import zipfile
 from types import SimpleNamespace
 
 import pymupdf
+
+import pdfobjects
 from PySide6.QtCore import (Qt, QBuffer, QByteArray, QIODevice, QPointF, QRectF,
                             QSettings, QSize, QTimer)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFontDatabase, QIcon, QImage,
                            QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen,
-                           QPixmap, QShortcut, QTransform)
+                           QPixmap, QPolygonF, QShortcut, QTransform)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QComboBox,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton, QComboBox,
+    QRadioButton,
     QScrollArea, QSizePolicy, QSplitter, QStatusBar, QTabWidget, QToolBar,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QSpinBox,
 )
 
 APP_NAME = "TrickPDF"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 MAX_UNDO = 25
 
 # (key, toolbar label, tooltip) for the Annotate toolbar
@@ -59,6 +64,7 @@ ANNOT_TOOLS = [
     ("browse", "🖐 Browse", "Scroll and read (double-click text or an annotation to edit it)"),
     ("select", "➤ Select", "Drag an annotation to move it; double-click to edit or delete it"),
     ("edittext", "✏ Edit Text", "Click any text to change it, in its own font, size and colour; paragraphs reflow"),
+    ("remove", "✂ Remove Logo", "Click a logo, watermark, picture or line to remove it, or drag a box around it"),
     ("highlight", "🖍 Highlight", "Drag across text to highlight it"),
     ("underline", "U̲nderline", "Drag across text to underline it"),
     ("strike", "S̶trike", "Drag across text to strike it through"),
@@ -1722,6 +1728,7 @@ class PageWidget(QLabel):
         self._drag = None
         self._sel = None
         self._hover = None  # on-screen rect of the text line under the mouse (Edit Text)
+        self._picked = ()    # on-screen outlines of what Remove Logo points at or has chosen
         self.setObjectName("page")
         self.setAlignment(Qt.AlignCenter)
         self.setMouseTracking(True)
@@ -1762,6 +1769,8 @@ class PageWidget(QLabel):
                 if r != self._hover:
                     self._hover = r
                     self.update()
+            elif self.viewer.tool == "remove":
+                self.set_picked(self.viewer.object_outline(self.index, self._page_point(e)))
             return super().mouseMoveEvent(e)
         if self.viewer.tool == "ink":
             self._drag.append(e.position())
@@ -1780,7 +1789,14 @@ class PageWidget(QLabel):
         z = self.viewer.zoom
         self.viewer.annotate(self.index, [(p.x() / z, p.y() / z) for p in pts])
 
+    def set_picked(self, shapes):
+        if shapes != self._picked:
+            self._picked = shapes
+            self.update()
+
     def leaveEvent(self, e):
+        if self.viewer.tool == "remove" and not self.viewer.removing:
+            self.set_picked(())
         if self._hover is not None:
             self._hover = None
             self.update()
@@ -1793,6 +1809,14 @@ class PageWidget(QLabel):
             p.setPen(QPen(QColor(47, 111, 235), 1, Qt.DashLine))
             p.setBrush(QColor(47, 111, 235, 28))
             p.drawRect(self._hover)
+            p.end()
+        if self._picked:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(217, 48, 37), 1.5))
+            p.setBrush(QColor(217, 48, 37, 45))
+            for shape in self._picked:
+                p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in shape]))
             p.end()
         if not self._drag or len(self._drag) < 2:
             return
@@ -1876,6 +1900,9 @@ class MainWindow(QMainWindow):
         self._font_files = load_font_files()  # font name -> font file the person chose
         self._fonts_written = False  # text edits embedded fonts: trim them on save
         self._qt_families = {}
+        self._objects = None         # pdfobjects.Store of the open document
+        self._scans = {}             # page index -> PageScan
+        self.removing = False        # the Remove Logo dialog is open
 
         self._build_ui()
         self._update_actions()
@@ -1939,6 +1966,8 @@ class MainWindow(QMainWindow):
         self.a_pages.setText("Extract pages to a new PDF…")
         tmenu.addAction(self.a_pages)
         menu_act(tmenu, "Watermark…", self.watermark_dialog)
+        menu_act(tmenu, "Remove logo / watermark (click it)",
+                 lambda: self.set_tool("remove"), "Ctrl+Shift+L")
         menu_act(tmenu, "Header && footer…", self.header_footer_dialog)
         menu_act(tmenu, "Page numbers…", self.page_numbers_dialog)
         menu_act(tmenu, "Crop pages…", self.crop_dialog)
@@ -2278,6 +2307,7 @@ class MainWindow(QMainWindow):
     def rebuild(self, keep_scroll=False):
         self.finish_text_edit(True)  # an open editing box belongs to a page widget
         self._line_cache = {}
+        self._objects = None
         pos = self.scroll.verticalScrollBar().value()
         for p in self.pages:
             p.setParent(None)
@@ -2327,6 +2357,7 @@ class MainWindow(QMainWindow):
     def page_changed(self, index):
         """Refresh one page after an in-place edit (no rebuild of the page list)."""
         self._line_cache.pop(index, None)
+        self._objects = None
         self.dirty = True
         self._update_actions()
         if index < len(self.pages):
@@ -2882,8 +2913,10 @@ class MainWindow(QMainWindow):
             if p._hover is not None:
                 p._hover = None
                 p.update()
+            p.set_picked(())
         self.color_btn.set_color(self.tool_color())
-        self.color_btn.setEnabled(self.tool not in (None, "erase", "select", "sign", "image", "edittext"))
+        self.color_btn.setEnabled(self.tool not in (None, "erase", "select", "sign", "image", "edittext",
+                                               "remove"))
         if self.tool:
             self.status.showMessage(f"{self.tool_actions[key].toolTip()}  ·  Esc to stop", 6000)
 
@@ -3127,6 +3160,8 @@ class MainWindow(QMainWindow):
         tiny = vrect.width < 5 and vrect.height < 5
         if tool == "erase":
             return self._erase_at(index, vis[0])
+        if tool == "remove":
+            return self.pick_objects(index, vis[0], None if tiny else vrect)
         if tool == "select":
             if not tiny:
                 self._move_annot(index, vis[0], vis[-1])
@@ -3219,6 +3254,264 @@ class MainWindow(QMainWindow):
         self.snapshot()
         page.delete_annot(page.load_annot(hit))
         self.page_changed(index)
+
+    # ---------------------------------------------- remove logos / watermarks
+    def object_scan(self, index, keep=True):
+        """What is painted on a page (cached until the document changes)."""
+        if self._objects is None or self._objects.doc is not self.doc:
+            self._objects, self._scans = pdfobjects.Store(self.doc), {}
+        if index in self._scans:
+            return self._scans[index]
+        scan = pdfobjects.PageScan(self._objects, self.doc[index])
+        if keep:
+            if len(self._scans) >= 30:
+                self._scans.pop(next(iter(self._scans)))
+            self._scans[index] = scan
+        return scan
+
+    def _outlines(self, index, items):
+        """On-screen corners (widget pixels) of each item."""
+        m, z = self.doc[index].rotation_matrix, self.zoom
+        out = []
+        for it in items[:400]:
+            r = pymupdf.Rect(it.rect)
+            quad = it.quad if it.kind in ("text", "image") else (r.tl, r.tr, r.br, r.bl)
+            pts = [pymupdf.Point(p) * m for p in quad]
+            out.append(tuple((p.x * z, p.y * z) for p in pts))
+        return tuple(out)
+
+    def object_outline(self, index, point):
+        """Outline of what a click at an on-screen page point would pick."""
+        if not self.doc:
+            return ()
+        page = self.doc[index]
+        try:
+            found = self.object_scan(index).at(pymupdf.Point(point) * page.derotation_matrix)
+        except Exception:  # a damaged page: nothing to offer
+            return ()
+        return self._outlines(index, found[0]) if found else ()
+
+    def object_choices(self, index, point, vrect=None):
+        """[(label, items or None, area or None)] for a click, or a dragged box."""
+        page = self.doc[index]
+        m = page.derotation_matrix
+        scan = self.object_scan(index)
+        if vrect is None:
+            return [(pdfobjects.describe(g), g, None) for g in scan.at(point * m)]
+        box = vrect * m
+        area = (box.x0, box.y0, box.x1, box.y1)
+        items = scan.inside(area)
+        out, seen = [], set()
+
+        def offer(label, some):
+            key = frozenset(id(i) for i in some)
+            if some and key not in seen:
+                seen.add(key)
+                out.append((label, some, None))
+
+        marks = [i for i in items if i.markish]
+        if len(marks) < len(items):
+            offer("Only the watermark: " + pdfobjects.describe(marks) if marks else "", marks)
+        groups = scan.split(items)
+        offer(pdfobjects.describe(items) if len(groups) == 1 else "Everything in the box", items)
+        offer("Only pictures and drawings", [i for i in items if i.kind != "text"])
+        offer("Only text", [i for i in items if i.kind == "text"])
+        for g in groups[:8]:
+            offer(pdfobjects.describe(g), g)
+        if scan.pictures_under(area):
+            out.append(("Wipe this area of the scan or picture", None, area))
+        return out
+
+    @staticmethod
+    def _object_copies(scan, groups):
+        """(items in the same place, all items) on a page that match the chosen groups."""
+        same, every, copies = {}, {}, 0
+        for g in groups:
+            # A lone rule or box beside other things is too common to look for elsewhere.
+            plain = len(groups) > 1 and len(g) < 3 and all(i.kind == "path" for i in g)
+            found = scan.copies(g)
+            if not plain:
+                copies = max(copies, len(found))
+            for moved, items in found:
+                if moved < 2:
+                    same.update((id(i), i) for i in items)
+                if moved < 2 or not plain:
+                    every.update((id(i), i) for i in items)
+        return list(same.values()), list(every.values()), copies
+
+    def _search_objects(self, index, choices):
+        """For each choice: {page: (found in the same place, number of copies)}."""
+        scan = self.object_scan(index)
+        groups = [scan.split(items) if items else None for _, items, _ in choices]
+        out = [{} for _ in choices]
+        n = len(self.doc)
+        bar = QProgressDialog("Looking for it on the other pages…", "Skip", 0, n, self)
+        bar.setWindowModality(Qt.WindowModal)
+        bar.setMinimumDuration(700)
+        for p in range(n):
+            bar.setValue(p)
+            if bar.wasCanceled():
+                break
+            try:
+                here = self.object_scan(p, keep=n <= 30)
+            except Exception:
+                continue
+            for k, g in enumerate(groups):
+                if g:
+                    same, every, copies = self._object_copies(here, g)
+                    if every:
+                        out[k][p] = (bool(same), copies)
+            if len(self._objects._ops) > 64:
+                self._objects._ops.clear()
+        bar.reset()
+        bar.deleteLater()
+        return out
+
+    def pick_objects(self, index, point, vrect=None):
+        """Remove Logo: ask what exactly to remove at a place, and where else."""
+        widget = self.pages[index]
+        try:
+            choices = self.object_choices(index, point, vrect)
+        except Exception as ex:
+            self.status.showMessage(f"This page could not be read: {ex}", 6000)
+            return
+        if not choices:
+            self.status.showMessage("Nothing to remove there. Click right on the logo, "
+                                    "or drag a box around all of it", 5000)
+            return
+        self.removing = True
+        try:
+            found = self._search_objects(index, choices)
+            answer = self._ask_removal(index, choices, found)
+        finally:
+            self.removing = False
+            widget.set_picked(())
+        if answer:
+            (_, items, area), scope, pages = answer
+            self.remove_objects(index, items, area, scope, pages)
+
+    def _ask_removal(self, index, choices, found):
+        """Dialog; returns (choice, scope, pages) or None."""
+        widget = self.pages[index]
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Remove logo / watermark")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Remove what is marked in red on the page:"))
+        what = QComboBox()
+        what.setObjectName("what")
+        what.addItems([c[0] for c in choices])
+        lay.addWidget(what)
+        if len(choices) > 1:
+            lay.addWidget(QLabel("Not the right thing? Pick another from the list above."))
+        radios = {k: QRadioButton() for k in ("one", "page", "same", "every")}
+        for k, r in radios.items():
+            r.setObjectName(k)
+            lay.addWidget(r)
+        only = QLineEdit()
+        only.setObjectName("pages")
+        only.setPlaceholderText("On all pages (or e.g. 1-3, 5)")
+        lay.addWidget(only)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        go = QPushButton("Remove")
+        go.setObjectName("danger")
+        go.setDefault(True)
+        bb.addButton(go, QDialogButtonBox.AcceptRole)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+
+        def show(k):
+            _, items, area = choices[k]
+            n = len(self.doc)
+            radios["one"].setText("Only this one")
+            if items is None:
+                m, z = self.doc[index].rotation_matrix, self.zoom
+                r = pymupdf.Rect(area)
+                pts = [q * m for q in (r.tl, r.tr, r.br, r.bl)]
+                widget.set_picked((tuple((p.x * z, p.y * z) for p in pts),))
+                same, copies, here = n, n, 1
+                radios["same"].setText(f"The same area on every page ({n} pages)")
+            else:
+                widget.set_picked(self._outlines(index, items))
+                same = sum(1 for s, _ in found[k].values() if s)
+                copies = sum(c for _, c in found[k].values())
+                here = found[k].get(index, (True, 1))[1]
+                radios["same"].setText(f"In the same place on every page it's on ({same} pages)")
+            radios["page"].setText(f"All {here} copies on this page")
+            radios["every"].setText(f"Every copy in the document ({copies} on "
+                                    f"{len(found[k])} pages)")
+            shown = {"one": True, "page": here > 1, "same": same > 1,
+                     "every": items is not None and copies > same and len(found[k]) > 1}
+            for key, r in radios.items():
+                r.setVisible(shown[key])
+            # A repeated logo or watermark is normally wanted gone from every page.
+            repeats = items and same > 1 and all(i.markish or i.kind != "text" for i in items)
+            radios["same" if repeats else "one"].setChecked(True)
+            only.setVisible(shown["same"] or shown["every"])
+
+        def scope_changed():
+            only.setEnabled(radios["same"].isChecked() or radios["every"].isChecked())
+
+        for r in radios.values():
+            r.toggled.connect(scope_changed)
+        what.currentIndexChanged.connect(show)
+        show(0)
+        scope_changed()
+        dlg.adjustSize()
+        # Beside the page's right edge, so what is marked stays in view.
+        corner = self.mapToGlobal(self.rect().bottomRight())
+        dlg.move(max(0, corner.x() - dlg.width() - 130), max(0, corner.y() - dlg.height() - 90))
+        if not dlg.exec():
+            return None
+        scope = next(k for k, r in radios.items() if r.isChecked())
+        pages = self._pages_from(only.text()) if scope in ("same", "every") else [index]
+        return (choices[what.currentIndex()], scope, pages) if pages else None
+
+    def remove_objects(self, index, items, area, scope, pages):
+        """Remove the chosen items (or wipe an area) from this page or several."""
+        groups = self.object_scan(index).split(items) if items else None
+        self.snapshot()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        done = []
+        try:
+            remover = pdfobjects.Remover(self._objects) if items else None
+            for p in pages:
+                if items is None:
+                    if pdfobjects.blank_area(self.doc[p], area):
+                        done.append(p)
+                    continue
+                if scope == "one":
+                    gone, scan = items, self.object_scan(p)
+                else:
+                    scan = self.object_scan(p, keep=False)
+                    same, every, _ = self._object_copies(scan, groups)
+                    gone = same if scope == "same" else every
+                    if p == index:  # what was clicked always goes
+                        gone = list({id(i): i for i in gone + items}.values())
+                if gone:
+                    remover.remove(scan, gone)
+                    done.append(p)
+        except Exception as ex:  # leave the document as it was
+            self.doc = pymupdf.open("pdf", self.undo_stack.pop())
+            self.rebuild(keep_scroll=True)
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, APP_NAME, f"That could not be removed:\n{ex}")
+            return False
+        QApplication.restoreOverrideCursor()
+        if not done:
+            self.undo_stack.pop()
+            self._update_actions()
+            self.status.showMessage("It isn't on those pages", 5000)
+            return False
+        if len(done) == 1:
+            self.page_changed(done[0])
+        else:
+            self.changed()
+        if self.find_edit.text():
+            self.run_search()
+        where = f"page {done[0] + 1}" if len(done) == 1 else f"{len(done)} pages"
+        self.status.showMessage(f"Removed from {where} · Ctrl+Z to undo", 6000)
+        return True
 
     # ------------------------------------------ watermark / header / split
     def _run_form(self, title, rows):
@@ -4068,6 +4361,12 @@ def self_test():
     te.edit_line(page, te.lines(page)[0], "Total due: 2,450 USD")
     ok = "Total due: 2,450 USD" in page.get_text()
     page.get_pixmap()
+    add_watermark(page, "SAMPLE", 60, (.5, .5, .5), .3, 45)
+    store = pdfobjects.Store(doc)
+    scan = pdfobjects.PageScan(store, page)
+    pdfobjects.Remover(store).remove(scan, [i for i in scan.items if i.markish])
+    left = doc[0].get_text()
+    ok = ok and "SAMPLE" not in left and "Total due" in left
     pymupdf.open("pdf", doc.tobytes())
     system_fonts()
     ok = ok and not draw_icon(32).isNull()
