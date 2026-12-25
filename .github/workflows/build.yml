@@ -3,6 +3,7 @@ name: Build Windows app
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +27,8 @@ jobs:
           $v = python packaging/build_assets.py build_assets | Select-Object -Last 1
           if ($LASTEXITCODE) { throw "build_assets failed" }
           "TRICKPDF_VERSION=$v" >> $env:GITHUB_ENV
+          # Installed copies update to any build with a higher number than their own.
+          "BUILD = $env:GITHUB_RUN_NUMBER" | Out-File buildinfo.py -Encoding ascii
       - name: Build app folder (for the installer)
         run: >
           pyinstaller --noconfirm --onedir --windowed --name TrickPDF
@@ -58,6 +61,14 @@ jobs:
           }
           & $iscc "/DAppVersion=$env:TRICKPDF_VERSION" packaging\TrickPDF.iss
           if ($LASTEXITCODE) { throw "installer build failed" }
+      - name: Check that installed and portable copies update themselves
+        shell: pwsh
+        run: ./packaging/test_update.ps1
+      - name: Describe this build for the updater
+        shell: pwsh
+        run: |
+          python packaging/make_manifest.py $env:TRICKPDF_VERSION $env:GITHUB_RUN_NUMBER dist/latest.json dist/TrickPDF-Setup.exe dist/TrickPDF.exe
+          if ($LASTEXITCODE) { throw "manifest failed" }
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -66,7 +77,7 @@ jobs:
           body: |
             TrickPDF ${{ env.TRICKPDF_VERSION }}, built from ${{ github.sha }}.
 
-            **TrickPDF-Setup.exe** (recommended) installs TrickPDF like any Windows app: Start menu, taskbar pinning, a desktop shortcut and "Open with" for PDF files. It opens instantly and can be uninstalled from Settings → Apps.
+            **TrickPDF-Setup.exe** (recommended) installs TrickPDF like any Windows app: Start menu, taskbar pinning, a desktop shortcut and "Open with" for PDF files. It opens instantly, keeps itself up to date and can be uninstalled from Settings → Apps.
 
             **TrickPDF.exe** is a portable copy that runs without installing (it takes a few seconds to start).
           prerelease: false
@@ -74,3 +85,4 @@ jobs:
           files: |
             dist/TrickPDF-Setup.exe
             dist/TrickPDF.exe
+            dist/latest.json

@@ -77,6 +77,11 @@ From the **Releases** page (built automatically on every push to `main`):
 Windows may say "Windows protected your PC" because the app isn't signed: choose **More info**,
 then **Run anyway**.
 
+TrickPDF keeps itself up to date: it looks for a new build when it starts and every few hours,
+downloads it in the background and installs it when you close the app (or straight away with
+**Restart and update**). Turn this off, or check by hand, in the **More** menu. If it's installed
+for all users, it only installs when you press the button, since Windows asks for an administrator.
+
 ## Run from source
 ```
 pip install -r requirements.txt

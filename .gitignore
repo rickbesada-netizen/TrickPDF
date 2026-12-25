@@ -4,3 +4,4 @@ dist/
 *.spec
 *.tmp
 build_assets/
+buildinfo.py

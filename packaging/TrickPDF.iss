@@ -31,6 +31,7 @@ Compression=lzma2/max
 SolidCompression=yes
 ChangesAssociations=yes
 CloseApplications=yes
+SetupMutex=TrickPDF.Setup
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -53,4 +54,30 @@ Root: HKA; Subkey: "Software\Classes\Applications\TrickPDF.exe"; ValueType: stri
 Root: HKA; Subkey: "Software\Classes\Applications\TrickPDF.exe\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""; Tasks: openwith
 
 [Run]
-Filename: "{app}\TrickPDF.exe"; Description: "{cm:LaunchProgram,TrickPDF}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\TrickPDF.exe"; Parameters: "--updated"; Description: "{cm:LaunchProgram,TrickPDF}"; Flags: nowait postinstall skipifsilent
+; An update started by TrickPDF itself: open it again, with the PDF that was open.
+Filename: "{app}\TrickPDF.exe"; Parameters: "--updated ""{param:openfile|}"""; Flags: nowait runasoriginaluser; Check: WantsRelaunch
+
+[Code]
+function WantsRelaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;
+
+{ An update starts while TrickPDF is closing. Wait for it, and give up rather than
+  replace files under a window that is still open. }
+function InitializeSetup: Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  if ExpandConstant('{param:relaunch|none}') = 'none' then
+    Exit;
+  Waited := 0;
+  while CheckForMutexes('TrickPDF.Running') and (Waited < 30000) do
+  begin
+    Sleep(200);
+    Waited := Waited + 200;
+  end;
+  Result := not CheckForMutexes('TrickPDF.Running');
+end;

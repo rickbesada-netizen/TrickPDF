@@ -18,6 +18,7 @@ Features
 - Page Tools: watermark, header & footer, page numbers, split PDF,
   insert blank page / another PDF, rotate left
 - Drag thumbnails to reorder pages; right-click a thumbnail for page actions
+- Updates itself: finds new builds, downloads them and installs them
 - Undo (Ctrl+Z), Save (Ctrl+S), Save As
 """
 
@@ -40,6 +41,7 @@ from types import SimpleNamespace
 import pymupdf
 
 import pdfobjects
+import updater
 from PySide6.QtCore import (Qt, QBuffer, QByteArray, QIODevice, QPointF, QRectF,
                             QSettings, QSize, QTimer)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFontDatabase, QIcon, QImage,
@@ -56,7 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "TrickPDF"
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 MAX_UNDO = 25
 
 # (key, toolbar label, tooltip) for the Annotate toolbar
@@ -107,6 +109,8 @@ QListWidget::item:selected { background:#2f6feb; border-radius:6px; }
 QScrollArea { background:#15161a; border:none; }
 QStatusBar { background:#26282e; }
 #findbar { background:#26282e; border-bottom:1px solid #3a3d46; }
+#updatebar { background:#1f3a6e; }
+#updatebar QLabel { background:transparent; }
 #page { background:white; }
 """
 
@@ -1907,6 +1911,16 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._update_actions()
 
+        self._asked_update = False   # the person pressed Check for updates: always answer
+        self._updating = False       # an install has started; the app is closing
+        self.updater = updater.Updater(VERSION, data_dir(), self)
+        self.updater.ready.connect(self._update_ready)
+        self.updater.available.connect(self._update_available)
+        self.updater.current.connect(self._update_current)
+        self.updater.failed.connect(self._update_failed)
+        self.updater.progress.connect(self._update_progress)
+        self._update_timer = QTimer(self, interval=4 * 3600 * 1000, timeout=self._auto_check)
+
     # ---------------------------------------------------------------- UI
     def _build_ui(self):
         tb = QToolBar("Main")
@@ -2009,6 +2023,12 @@ class MainWindow(QMainWindow):
         self.a_unprotect = menu_act(menu, "Remove password…", self.unprotect)
         self.a_wm = menu_act(menu, "Remove text everywhere (list of words)…", self.bulk_delete_dialog)
         menu.addSeparator()
+        menu.addAction("Check for updates…", self.check_updates)
+        self.a_autoupdate = menu.addAction("Update automatically")
+        self.a_autoupdate.setCheckable(True)
+        self.a_autoupdate.setChecked(app_settings().value("autoupdate", True, type=bool))
+        self.a_autoupdate.setToolTip("Download new versions and install them when TrickPDF closes")
+        self.a_autoupdate.toggled.connect(self._autoupdate_changed)
         menu.addAction(f"About {APP_NAME}", lambda: QMessageBox.about(
             self, APP_NAME, f"{APP_NAME} {VERSION}\nA lightweight PDF editor."))
 
@@ -2144,6 +2164,24 @@ class MainWindow(QMainWindow):
         cl = QVBoxLayout(central)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(0)
+        self.updatebar = QWidget()
+        self.updatebar.setObjectName("updatebar")
+        self.updatebar.setAttribute(Qt.WA_StyledBackground)
+        ul = QHBoxLayout(self.updatebar)
+        ul.setContentsMargins(12, 6, 10, 6)
+        self.update_label = QLabel("")
+        self.update_btn = QPushButton("Restart and update")
+        self.update_btn.setObjectName("accent")
+        self.update_btn.clicked.connect(self.update_now)
+        later = QPushButton("Later")
+        later.clicked.connect(self.updatebar.hide)
+        ul.addWidget(self.update_label)
+        ul.addStretch()
+        ul.addWidget(self.update_btn)
+        ul.addWidget(later)
+        self.updatebar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.updatebar.hide()
+        cl.addWidget(self.updatebar)
         cl.addWidget(self.findbar)
         cl.addWidget(split)
         self.setCentralWidget(central)
@@ -2277,10 +2315,106 @@ class MainWindow(QMainWindow):
         return self._save_to(f)
 
     def closeEvent(self, e):
-        if self.maybe_save():
-            e.accept()
-        else:
+        if not self._updating and not self.maybe_save():
             e.ignore()
+            return
+        e.accept()
+        self._install_on_close()
+
+    # ------------------------------------------------------------- updates
+    def start_updates(self):
+        """Look for updates shortly after starting, then every few hours."""
+        self._update_timer.start()
+        QTimer.singleShot(3000, self._auto_check)
+
+    def _auto_check(self):
+        if self.a_autoupdate.isChecked() and self.updater.kind and not self.updater.file:
+            self.updater.check()
+
+    def _autoupdate_changed(self, on):
+        app_settings().setValue("autoupdate", on)
+        if on:
+            self._auto_check()
+
+    def check_updates(self):
+        self._asked_update = True
+        if self.updater.file:
+            self._update_ready(self.updater.version)
+            return
+        self.updater.check()
+        self.status.showMessage("Checking for updates…", 10000)
+
+    def _update_progress(self, percent):
+        if self._asked_update:
+            self.status.showMessage(f"Downloading the update… {percent}%", 10000)
+
+    def _update_ready(self, version):
+        self._asked_update = False
+        self.status.clearMessage()
+        self.update_label.setText(
+            f"TrickPDF {version} is ready."
+            + (" It installs when you close TrickPDF, or right now:" if self._can_install_on_close()
+               else ""))
+        self.update_btn.setText("Restart and update")
+        self.updatebar.show()
+
+    def _update_available(self, version):
+        """Newer build, but this copy (e.g. run from source) can't replace itself."""
+        self._asked_update = False
+        self.status.clearMessage()
+        self.update_label.setText(f"TrickPDF {version} is available.")
+        self.update_btn.setText("Open the download page")
+        self.updatebar.show()
+
+    def _update_current(self):
+        if self._asked_update:
+            self._asked_update = False
+            self.status.clearMessage()
+            QMessageBox.information(self, APP_NAME, f"You have the newest version ({VERSION}).")
+
+    def _update_failed(self, why):
+        if self._asked_update:  # background checks stay quiet, e.g. when offline
+            self._asked_update = False
+            self.status.clearMessage()
+            QMessageBox.warning(self, APP_NAME, f"Could not get the update:\n{why}")
+
+    def update_now(self):
+        """Save, install the update and start again with the same PDF."""
+        if not self.updater.file:
+            open_externally(updater.RELEASES)
+            return
+        if updater.others_running():
+            QMessageBox.information(self, APP_NAME, "Close the other TrickPDF windows first, "
+                                    "then press Restart and update again.")
+            return
+        if not self.maybe_save():
+            return
+        try:
+            self.updater.install(relaunch=True, document=self.path)
+        except Exception as ex:
+            QMessageBox.warning(
+                self, APP_NAME, f"The update could not be installed:\n{ex}\n\n"
+                f"You can download it yourself from\n{updater.RELEASES}")
+            return
+        self._updating = True
+        self.close()
+        QApplication.quit()
+
+    def _can_install_on_close(self):
+        # An install for all users asks for an administrator: only when told to update.
+        return self.a_autoupdate.isChecked() and not (
+            self.updater.kind == "installed" and updater.for_everyone())
+
+    def _install_on_close(self):
+        if (self._updating or not self.updater.file or not self._can_install_on_close()
+                or QApplication.instance().isSavingSession()  # Windows is shutting down
+                or updater.others_running()):
+            return
+        self._updating = True
+        try:
+            self.updater.install(relaunch=False)
+        except Exception:  # stays on this version; the next start tries again
+            pass
 
     # ---------------------------------------------------------------- undo
     def snapshot(self):
@@ -4369,8 +4503,29 @@ def self_test():
     ok = ok and "SAMPLE" not in left and "Total due" in left
     pymupdf.open("pdf", doc.tobytes())
     system_fonts()
+    ok = ok and updater.version_key("2.10.0") > updater.version_key("2.9.9", 50)
     ok = ok and not draw_icon(32).isNull()
     return 0 if ok else 1
+
+
+def update_test(window, updated):
+    """Drives one real update: press the button when it is ready, then report and quit."""
+    log = os.environ["TRICKPDF_UPDATE_TEST"]
+
+    def note(text):
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+
+    if updated:
+        note(f"updated {window.path or ''}")
+        QTimer.singleShot(1500, QApplication.quit)
+        return
+    note("started")
+    window.updater.failed.connect(lambda why: note(f"failed {why}"))
+    if os.environ.get("TRICKPDF_UPDATE_ON_CLOSE"):
+        window.updater.ready.connect(lambda _v: window.close())
+    else:
+        window.updater.ready.connect(lambda _v: window.update_now())
 
 
 def main():
@@ -4399,11 +4554,23 @@ def main():
     app.setStyle("Fusion")
     app.setWindowIcon(app_icon())
     app.setStyleSheet(STYLE)
+    updated = "--updated" in sys.argv
+    if getattr(sys, "frozen", False) and not updated and updater.being_installed():
+        QMessageBox.information(None, APP_NAME, "TrickPDF is being updated. "
+                                "Open it again in a few seconds.")
+        return
+    updater.mark_running()
+    updater.clean_portable()
     w = MainWindow()
     w.show()
+    w.start_updates()
+    if updated:
+        w.status.showMessage(f"Updated to TrickPDF {VERSION}", 10000)
     files = [a for a in sys.argv[1:] if not a.startswith("--")]
     if files and os.path.exists(files[0]):
         w.open_file(files[0])
+    if os.environ.get("TRICKPDF_UPDATE_TEST"):  # the GitHub build's update test
+        update_test(w, updated)
     sys.exit(app.exec())
 
 
