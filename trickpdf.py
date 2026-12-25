@@ -4555,7 +4555,7 @@ def main():
     app.setWindowIcon(app_icon())
     app.setStyleSheet(STYLE)
     updated = "--updated" in sys.argv
-    if getattr(sys, "frozen", False) and not updated and updater.being_installed():
+    if not updated and updater.install_kind() == "installed" and updater.being_installed():
         QMessageBox.information(None, APP_NAME, "TrickPDF is being updated. "
                                 "Open it again in a few seconds.")
         return

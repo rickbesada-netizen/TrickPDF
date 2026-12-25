@@ -13,7 +13,7 @@ $env:TRICKPDF_UPDATE_TEST = "$work\log.txt"
 function Wait-Until($what, [scriptblock]$test, $seconds = 180) {
     for ($i = 0; $i -lt $seconds; $i++) { if (& $test) { "  $what"; return }; Start-Sleep 1 }
     if (Test-Path $env:TRICKPDF_UPDATE_TEST) { Get-Content $env:TRICKPDF_UPDATE_TEST }
-    Get-Process | Where-Object Name -like "TrickPDF*" | Format-Table Id, Name, Path
+    Get-Process | Where-Object Name -like "*TrickPDF*" | Format-Table Id, Name, Path
     throw "timed out: $what"
 }
 function Hash($f) { try { (Get-FileHash $f -ErrorAction Stop).Hash } catch { "" } }
@@ -30,7 +30,7 @@ function Run-Update($name, $exe, $good, $relaunch) {
         Wait-Until "reopened with the same PDF" {
             (Get-Content $env:TRICKPDF_UPDATE_TEST -ErrorAction SilentlyContinue) -match "^updated .*my file\.pdf" }
     }
-    Wait-Until "everything closed" { -not (Get-Process | Where-Object Name -like "TrickPDF*") }
+    Wait-Until "everything closed" { -not (Get-Process | Where-Object Name -like "*TrickPDF*") }
 }
 
 try {
