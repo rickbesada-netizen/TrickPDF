@@ -49,7 +49,7 @@ A lightweight PDFGear-style PDF editor for Windows.
 - Organize pages (Ctrl+Shift+O): a grid to drag pages into order, rotate, delete or reverse
 - Drag thumbnails to reorder; right-click a thumbnail to rotate, duplicate, insert or delete
 - Rotate, delete, extract, duplicate and crop pages; insert blank pages or another PDF
-- Merge PDFs, split a PDF (every N pages, each page, or custom ranges)
+- Merge PDFs and images (PNG, JPG…) into one PDF, in any order; split a PDF (every N pages, each page, or custom ranges)
 - Watermark, header & footer, page numbers ({page}, {total}, {date}, {name})
 - Bookmarks: add, rename, delete
 

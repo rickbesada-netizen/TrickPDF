@@ -24,6 +24,7 @@ Features
 
 import datetime
 import difflib
+import faulthandler
 import html
 import io
 import json
@@ -35,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 import zipfile
 from types import SimpleNamespace
 
@@ -58,8 +60,11 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "TrickPDF"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 MAX_UNDO = 25
+MAX_UNDO_BYTES = 300 * 1024 * 1024  # undo keeps whole copies of the file: big files get fewer steps
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp")
+IMAGE_FILTER = "*" + " *".join(IMAGE_EXT)
 
 # (key, toolbar label, tooltip) for the Annotate toolbar
 ANNOT_TOOLS = [
@@ -1519,6 +1524,132 @@ class OrganizerList(QListWidget):
             it.setSelected(True)
 
 
+def can_combine(path):
+    return path.lower().endswith((".pdf",) + IMAGE_EXT)
+
+
+def load_as_pdf(path, password=None):
+    """Open a PDF or picture as a PDF document. Pictures bigger than A4 are fitted onto it."""
+    doc = pymupdf.open(path)
+    if doc.is_pdf:
+        if doc.needs_pass and not doc.authenticate(password or ""):
+            doc.close()
+            raise PermissionError("it is password protected")
+        if not len(doc):
+            raise ValueError("it has no pages")
+        return doc
+    with doc:
+        src = pymupdf.open("pdf", doc.convert_to_pdf())
+    out = pymupdf.open()
+    for i in range(len(src)):
+        r = src[i].rect
+        long, short = max(r.width, r.height), min(r.width, r.height)
+        k = min(1, 842 / long, 595 / short)
+        page = out.new_page(width=r.width * k, height=r.height * k)
+        page.show_pdf_page(page.rect, src, i)
+    return out
+
+
+class CombineDialog(QDialog):
+    """Choose PDFs and pictures and put them in order. The open PDF, if any, is one of the rows."""
+
+    def __init__(self, parent, current=None, files=()):
+        super().__init__(parent)
+        self.setWindowTitle("Combine PDFs and images")
+        self.resize(620, 440)
+        lay = QVBoxLayout(self)
+        tip = QLabel("Add PDFs and pictures. They are joined from top to bottom; drag to reorder.")
+        tip.setStyleSheet("color:#aaa;")
+        lay.addWidget(tip)
+        self.list = QListWidget()
+        self.list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.list.currentRowChanged.connect(lambda _: self._refresh())
+        self.list.model().rowsMoved.connect(lambda *_: self._refresh())
+        lay.addWidget(self.list)
+        row = QHBoxLayout()
+        self.buttons = {}
+        for key, text, slot in (("add", "➕ Add files…", self.choose),
+                                ("up", "▲ Up", lambda: self.move_current(-1)),
+                                ("down", "▼ Down", lambda: self.move_current(1)),
+                                ("remove", "Remove", self.remove)):
+            b = QPushButton(text)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, slot=slot: slot())
+            row.addWidget(b)
+            self.buttons[key] = b
+        row.addStretch()
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = bb.button(QDialogButtonBox.Ok)
+        self.ok.setText("Combine")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        row.addWidget(bb)
+        lay.addLayout(row)
+        if current:
+            self._append(current, None)
+        self.add_files(files)
+        self._refresh()
+
+    def _append(self, label, data):
+        it = QListWidgetItem(label)
+        it.setData(Qt.UserRole, data)  # None: the open PDF
+        it.setFlags(it.flags() & ~Qt.ItemIsDropEnabled)
+        self.list.addItem(it)
+
+    def _refresh(self):
+        r, it = self.list.currentRow(), self.list.currentItem()
+        self.buttons["up"].setEnabled(r > 0)
+        self.buttons["down"].setEnabled(0 <= r < self.list.count() - 1)
+        self.buttons["remove"].setEnabled(it is not None and it.data(Qt.UserRole) is not None)
+        self.ok.setEnabled(any(f is not None for f in self.order()))
+
+    def choose(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Choose PDFs and images", "",
+                                                f"PDFs and images (*.pdf {IMAGE_FILTER})")
+        self.add_files(files)
+
+    def add_files(self, files):
+        problems = []
+        for f in files:
+            password = None
+            while True:
+                try:
+                    with load_as_pdf(f, password) as doc:
+                        n = len(doc)
+                    self._append(f"{os.path.basename(f)}   ({n} page{'s' if n != 1 else ''})",
+                                 [f, password])
+                except PermissionError as ex:
+                    if "password" in str(ex):
+                        password, ok = QInputDialog.getText(
+                            self, "Password", f"Password for {os.path.basename(f)}:", QLineEdit.Password)
+                        if ok and password:
+                            continue
+                    problems.append(f"{os.path.basename(f)}: {ex}")
+                except Exception as ex:
+                    problems.append(f"{os.path.basename(f)}: {ex}")
+                break
+        self._refresh()
+        if problems:
+            QMessageBox.warning(self, APP_NAME, "Could not add:\n" + "\n".join(problems))
+
+    def move_current(self, delta):
+        r = self.list.currentRow()
+        if r < 0 or not 0 <= r + delta < self.list.count():
+            return
+        self.list.insertItem(r + delta, self.list.takeItem(r))
+        self.list.setCurrentRow(r + delta)
+
+    def remove(self):
+        it = self.list.currentItem()
+        if it is not None and it.data(Qt.UserRole) is not None:
+            self.list.takeItem(self.list.row(it))
+        self._refresh()
+
+    def order(self):
+        """[path, password] of each row from top to bottom; None is the open PDF."""
+        return [self.list.item(r).data(Qt.UserRole) for r in range(self.list.count())]
+
+
 class PageOrganizer(QDialog):
     """Organize pages: drag to reorder, select to rotate or delete. Nothing changes until OK."""
 
@@ -1954,7 +2085,7 @@ class MainWindow(QMainWindow):
         self.a_rotate = act("⟳ Rotate", self.rotate_page, "Ctrl+R", "Rotate current page")
         self.a_delpage = act("🗑 Delete Page", self.delete_pages_dialog)
         self.a_pages = act("Extract Pages", self.extract_pages_dialog)
-        self.a_merge = act("➕ Merge", self.merge_dialog)
+        self.a_merge = act("➕ Merge", self.merge_dialog, None, "Combine PDFs and images into one PDF")
 
         self.doc_only = []  # menu actions that need an open document
 
@@ -2195,7 +2326,7 @@ class MainWindow(QMainWindow):
         has = self.doc is not None
         for a in (self.a_save, self.a_saveas, self.a_find, self.a_extract,
                   self.a_zout, self.a_zin, self.a_fit, self.a_rotate,
-                  self.a_delpage, self.a_pages, self.a_merge, self.a_img_export,
+                  self.a_delpage, self.a_pages, self.a_img_export,
                   self.a_compress, self.a_protect, self.a_unprotect, self.a_wm,
                   self.a_tools, *self.doc_only):
             a.setEnabled(has)
@@ -2213,9 +2344,12 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         files = [u.toLocalFile() for u in e.mimeData().urls()]
-        pdfs = [f for f in files if f.lower().endswith(".pdf")]
-        if pdfs:
-            self.open_file(pdfs[0])
+        files = [f for f in files if can_combine(f)]
+        if len(files) == 1 and files[0].lower().endswith(".pdf"):
+            if self.maybe_save():
+                self.open_file(files[0])
+        elif files:  # let the drop finish before a dialog opens
+            QTimer.singleShot(0, lambda: self.combine(files))
 
     # ------------------------------------------------------------- file io
     def maybe_save(self):
@@ -2248,8 +2382,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, APP_NAME, "Wrong password.")
                 return
             self.password = pw
+        original = path
         if not doc.is_pdf:  # e.g. XPS/EPUB/images -> convert
-            doc = pymupdf.open("pdf", doc.convert_to_pdf())
+            try:
+                doc = pymupdf.open("pdf", doc.convert_to_pdf())
+            except Exception as ex:
+                QMessageBox.critical(self, APP_NAME, f"Could not open file:\n{ex}")
+                return
+            path = None  # Save must ask for a name, not write a PDF over the picture
         self.doc = doc
         self.path = path
         self.dirty = False
@@ -2257,8 +2397,8 @@ class MainWindow(QMainWindow):
         self.clear_search()
         self.rebuild()
         QTimer.singleShot(0, self.fit_width)
-        self._add_recent(path)
-        self.status.showMessage(f"Opened {os.path.basename(path)} — {len(doc)} pages", 4000)
+        self._add_recent(original)
+        self.status.showMessage(f"Opened {os.path.basename(original)} — {len(doc)} pages", 4000)
 
     def _save_to(self, path):
         self.finish_text_edit(True)
@@ -2279,8 +2419,19 @@ class MainWindow(QMainWindow):
                 tmp = path + ".trickpdf.tmp"
                 self.doc.save(tmp, **kw)
                 self.doc.close()
-                os.replace(tmp, path)
-                self.doc = pymupdf.open(path)
+                try:
+                    os.replace(tmp, path)
+                    self.doc = pymupdf.open(path)
+                except OSError as ex:  # e.g. open in another program: keep the work open
+                    with open(tmp, "rb") as fh:
+                        self.doc = pymupdf.open("pdf", fh.read())
+                    if self.password:
+                        self.doc.authenticate(self.password)
+                    os.remove(tmp)
+                    self.rebuild(keep_scroll=True)
+                    raise RuntimeError("The file is in use by another program or cannot be "
+                                       "changed. Close it there and try again, or use Save As. "
+                                       f"Your changes are still open here.\n\n{ex}") from ex
                 if self.password:
                     self.doc.authenticate(self.password)
                 self.rebuild(keep_scroll=True)
@@ -2418,8 +2569,12 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- undo
     def snapshot(self):
-        self.undo_stack.append(self.doc.tobytes())
-        if len(self.undo_stack) > MAX_UNDO:
+        self._push_undo(self.doc.tobytes())
+
+    def _push_undo(self, data):
+        self.undo_stack.append(data)
+        while len(self.undo_stack) > 1 and (len(self.undo_stack) > MAX_UNDO or
+                                            sum(map(len, self.undo_stack)) > MAX_UNDO_BYTES):
             self.undo_stack.pop(0)
 
     def changed(self):
@@ -2514,10 +2669,17 @@ class MainWindow(QMainWindow):
         top = self.scroll.verticalScrollBar().value()
         bottom = top + self.scroll.viewport().height()
         margin = self.scroll.viewport().height()
+        # Positions are added up: right after a rebuild the layout has not placed the pages
+        # yet, and p.y() would make every page look visible.
+        y = self.page_layout.contentsMargins().top()
         for p in self.pages:
-            y = p.y()
-            if y + p.height() >= top - margin and y <= bottom + margin:
+            h = p.height()
+            if y + h >= top - margin and y <= bottom + margin:
                 p.render()
+            elif p.rendered_zoom is not None and (y + h < top - 4 * margin or y > bottom + 4 * margin):
+                p.clear()  # far away: free its picture (it keeps its size)
+                p.rendered_zoom = None
+            y += h + self.page_layout.spacing()
 
     def current_page(self):
         if not self.pages:
@@ -2530,6 +2692,14 @@ class MainWindow(QMainWindow):
 
     def go_to_page(self, i):
         if 0 <= i < len(self.pages):
+            for p in self.pages:  # after a rebuild: place new pages now, not a moment later
+                if p.isHidden():
+                    p.show()
+            self.page_layout.activate()
+            QApplication.sendPostedEvents(self.page_host)
+            QApplication.sendPostedEvents(self.scroll)
+            self.page_host.resize(self.page_host.width(), max(self.page_host.height(),
+                                                              self.page_layout.sizeHint().height()))
             self.scroll.verticalScrollBar().setValue(self.pages[i].y() - 10)
 
     def set_zoom(self, z):
@@ -2951,19 +3121,58 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"Saved {len(pages)} page(s) to {f}", 5000)
 
     def merge_dialog(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Choose PDFs to add to the end", "",
-                                                "PDF files (*.pdf)")
+        self.combine()
+
+    def combine(self, files=()):
+        """Join PDFs and pictures, before or after the open PDF or into a new one."""
+        self.finish_text_edit(True)
+        current = None
+        if self.doc:
+            n = len(self.doc)
+            name = os.path.basename(self.path) if self.path else "Untitled"
+            current = f"{name}   (open now, {n} page{'s' if n != 1 else ''})"
+        dlg = CombineDialog(self, current, files)
         if not files:
+            dlg.choose()
+            if not any(dlg.order()):
+                return
+        if not dlg.exec():
             return
-        self.snapshot()
-        for f in files:
-            try:
-                with pymupdf.open(f) as other:
-                    self.doc.insert_pdf(other)
-            except Exception as ex:
-                QMessageBox.warning(self, APP_NAME, f"Skipped {f}:\n{ex}")
-        self.changed()
-        self.status.showMessage(f"Merged {len(files)} file(s)", 4000)
+        order = dlg.order()
+        if any(order):
+            _, err = self._busy(self._combine, order)
+            if err:
+                QMessageBox.critical(self, APP_NAME, f"Could not combine the files:\n{err}")
+
+    def _combine(self, order):
+        fresh = self.doc is None
+        # Work on a copy, so a file that fails half way leaves the open PDF as it was.
+        before = None if fresh else self.doc.tobytes()
+        out = pymupdf.open() if fresh else pymupdf.open("pdf", before)
+        at, first, added = 0, None, 0
+        for entry in order:
+            if entry is None:
+                at = len(out)
+                continue
+            with load_as_pdf(*entry) as src:
+                try:
+                    n = len(src)
+                    out.insert_pdf(src, start_at=at if at < len(out) else -1)
+                except Exception as ex:
+                    raise RuntimeError(f"{os.path.basename(entry[0])}: {ex}") from ex
+            first = at if first is None else first
+            at += n
+            added += n
+        if fresh:
+            self.path = self.password = None
+            self.undo_stack.clear()
+        else:
+            self._push_undo(before)
+        self.doc = out
+        self._pages_reordered(first, f"Combined: added {added} page(s). Now {len(out)} pages. "
+                              "Save to keep it.")
+        if fresh:
+            QTimer.singleShot(0, self.fit_width)
 
     def export_images(self):
         d = QFileDialog.getExistingDirectory(self, "Folder to save page images")
@@ -2980,13 +3189,20 @@ class MainWindow(QMainWindow):
     def images_to_pdf(self):
         files, _ = QFileDialog.getOpenFileNames(
             self, "Choose images", "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)")
+            f"Images ({IMAGE_FILTER})")
         if not files:
             return
-        out = pymupdf.open()
+        out, skipped = pymupdf.open(), []
         for f in files:
-            with pymupdf.open(f) as img:
-                out.insert_pdf(pymupdf.open("pdf", img.convert_to_pdf()))
+            try:
+                with load_as_pdf(f) as img:
+                    out.insert_pdf(img)
+            except Exception as ex:
+                skipped.append(f"{os.path.basename(f)}: {ex}")
+        if skipped:
+            QMessageBox.warning(self, APP_NAME, "Could not read:\n" + "\n".join(skipped))
+        if not len(out):
+            return
         f, _ = QFileDialog.getSaveFileName(self, "Save PDF", "images.pdf", "PDF files (*.pdf)")
         if f:
             out.save(f)
@@ -4505,6 +4721,12 @@ def self_test():
     system_fonts()
     ok = ok and updater.version_key("2.10.0") > updater.version_key("2.9.9", 50)
     ok = ok and not draw_icon(32).isNull()
+    with tempfile.TemporaryDirectory() as d:  # a picture and a PDF combine
+        png = os.path.join(d, "icon.png")
+        ok = ok and draw_icon(64).save(png)
+        with load_as_pdf(png) as pic:
+            doc.insert_pdf(pic)
+        ok = ok and len(doc) == 2
     return 0 if ok else 1
 
 
@@ -4526,6 +4748,36 @@ def update_test(window, updated):
         window.updater.ready.connect(lambda _v: window.close())
     else:
         window.updater.ready.connect(lambda _v: window.update_now())
+
+
+def catch_errors():
+    """Tell the person about an unexpected error (and log it) instead of failing silently."""
+    log = os.path.join(data_dir(), "errors.log")
+    showing = []
+
+    def hook(kind, value, tb):
+        text = "".join(traceback.format_exception(kind, value, tb))
+        try:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(f"--- {datetime.datetime.now():%Y-%m-%d %H:%M:%S} TrickPDF {VERSION}\n{text}\n")
+        except OSError:
+            pass
+        if showing or QApplication.instance() is None:
+            return
+        showing.append(1)
+        try:
+            QMessageBox.warning(None, APP_NAME, "Something went wrong with that action, but TrickPDF "
+                                f"is still running.\n\n{value or kind.__name__}\n\nDetails: {log}")
+        finally:
+            showing.clear()
+
+    sys.excepthook = hook
+    try:  # hard crashes leave a trace too; the file stays open for the life of the app
+        os.makedirs(data_dir(), exist_ok=True)
+        catch_errors.file = open(os.path.join(data_dir(), "crash.log"), "a", encoding="utf-8")
+        faulthandler.enable(catch_errors.file)
+    except (OSError, ValueError):
+        pass
 
 
 def main():
@@ -4554,6 +4806,7 @@ def main():
     app.setStyle("Fusion")
     app.setWindowIcon(app_icon())
     app.setStyleSheet(STYLE)
+    catch_errors()
     updated = "--updated" in sys.argv
     if not updated and updater.install_kind() == "installed" and updater.being_installed():
         QMessageBox.information(None, APP_NAME, "TrickPDF is being updated. "
