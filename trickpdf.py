@@ -60,7 +60,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "TrickPDF"
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 MAX_UNDO = 25
 MAX_UNDO_BYTES = 300 * 1024 * 1024  # undo keeps whole copies of the file: big files get fewer steps
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp")
@@ -1528,6 +1528,12 @@ def can_combine(path):
     return path.lower().endswith((".pdf",) + IMAGE_EXT)
 
 
+def in_name_order(files):
+    """File windows list selections in odd orders; by name, photo 2 comes before photo 10."""
+    return sorted(files, key=lambda f: [(0, int(t), "") if t.isdigit() else (1, 0, t)
+                                        for t in re.findall(r"[0-9]+|[^0-9]+", os.path.basename(f).lower())])
+
+
 def load_as_pdf(path, password=None):
     """Open a PDF or picture as a PDF document. Pictures bigger than A4 are fitted onto it."""
     doc = pymupdf.open(path)
@@ -1610,7 +1616,7 @@ class CombineDialog(QDialog):
 
     def add_files(self, files):
         problems = []
-        for f in files:
+        for f in in_name_order(files):
             password = None
             while True:
                 try:
@@ -2364,9 +2370,13 @@ class MainWindow(QMainWindow):
     def open_dialog(self):
         if not self.maybe_save():
             return
-        f, _ = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF files (*.pdf);;All files (*)")
-        if f:
-            self.open_file(f)
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Open (select several to combine them)", "",
+            f"PDFs and images (*.pdf {IMAGE_FILTER});;PDF files (*.pdf);;All files (*)")
+        if len(files) == 1:
+            self.open_file(files[0])
+        elif files:
+            self.combine(files, fresh=True)
 
     def open_file(self, path):
         try:
@@ -3123,11 +3133,12 @@ class MainWindow(QMainWindow):
     def merge_dialog(self):
         self.combine()
 
-    def combine(self, files=()):
-        """Join PDFs and pictures, before or after the open PDF or into a new one."""
+    def combine(self, files=(), fresh=False):
+        """Join PDFs and pictures, before or after the open PDF or into a new one
+        (when nothing is open, or fresh)."""
         self.finish_text_edit(True)
         current = None
-        if self.doc:
+        if self.doc and not fresh:
             n = len(self.doc)
             name = os.path.basename(self.path) if self.path else "Untitled"
             current = f"{name}   (open now, {n} page{'s' if n != 1 else ''})"
@@ -3145,7 +3156,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, APP_NAME, f"Could not combine the files:\n{err}")
 
     def _combine(self, order):
-        fresh = self.doc is None
+        fresh = None not in order  # the open PDF is not one of the rows
         # Work on a copy, so a file that fails half way leaves the open PDF as it was.
         before = None if fresh else self.doc.tobytes()
         out = pymupdf.open() if fresh else pymupdf.open("pdf", before)
@@ -3193,7 +3204,7 @@ class MainWindow(QMainWindow):
         if not files:
             return
         out, skipped = pymupdf.open(), []
-        for f in files:
+        for f in in_name_order(files):
             try:
                 with load_as_pdf(f) as img:
                     out.insert_pdf(img)
